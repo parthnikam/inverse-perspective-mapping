@@ -1,0 +1,26 @@
+{
+  "image_width": 1920,
+  "image_height": 1200,
+  "source": "VGGT camera branch, run on 30 uniformly sampled frames from each original GoCart video; projected from 518x322 model input to source resolution.",
+  "quality": "provisional_estimate_not_checkerboard_calibration",
+  "cameras": {
+    "left": {
+      "fx": 870.98,
+      "fy": 859.61,
+      "cx": 960.0,
+      "cy": 600.0,
+      "fx_p10_p90": [820.36, 888.22],
+      "fy_p10_p90": [810.75, 897.18],
+      "sample_count": 30
+    },
+    "right": {
+      "fx": 854.03,
+      "fy": 852.54,
+      "cx": 960.0,
+      "cy": 600.0,
+      "fx_p10_p90": [786.59, 910.04],
+      "fy_p10_p90": [777.25, 905.59],
+      "sample_count": 30
+    }
+  }
+}

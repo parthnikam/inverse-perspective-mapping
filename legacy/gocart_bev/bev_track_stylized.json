@@ -1,0 +1,22 @@
+{
+  "source": "/home/ceamthoragx/Public/digital_twinning/ipm/gocart_bev/bev_road_probability.png",
+  "width_px": 4712,
+  "height_px": 5365,
+  "source_resolution_m_per_px": 0.05,
+  "probability_threshold": 140,
+  "close_kernel_px": 151,
+  "gap_bridge_scale_m": 7.55,
+  "padding_px": 150,
+  "edge_sigma_px": 7.0,
+  "alpha_cutoff": 90,
+  "green_rgb": [
+    34,
+    197,
+    94
+  ],
+  "preserves_source_road_width": true,
+  "outputs": [
+    "bev_track_stylized_transparent.png",
+    "bev_track_stylized_black.png"
+  ]
+}
