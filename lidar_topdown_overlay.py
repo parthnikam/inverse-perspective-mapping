@@ -5,43 +5,37 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from ipm_pipeline import FusedTrajectory, build_lidar_and_overlay
-
-
-def add_lidar_args(ap: argparse.ArgumentParser) -> None:
-    """Attach LiDAR top-down mapping CLI options to an ArgumentParser."""
-    ap.add_argument("--lidar-resolution", type=float, default=0.05, help="LiDAR raster resolution (m/px).")
-    ap.add_argument("--min-range", type=float, default=1.5, help="Ignore LiDAR returns closer than this (m).")
-    ap.add_argument("--max-range", type=float, default=35.0, help="Ignore LiDAR returns farther than this (m).")
-    ap.add_argument("--stride", type=int, default=1, help="Process every N-th LiDAR scan.")
-    ap.add_argument("--max-scans", type=int, default=None, help="Optional cap on processed LiDAR scans.")
+from ipm_pipeline import build_lidar_and_overlay, load_fused_trajectory
+from ipm_pipeline.cli import (
+    add_common_io_args,
+    add_lidar_args,
+    add_sensor_rig_args,
+    resolve_rig_from_args,
+)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument(
-        "--data-root",
-        type=Path,
-        default=Path("/home/ceamthoragx/Downloads/NewCampusMap/campus_mavro_extract"),
-        help="Dataset root containing lidar/, gps/, imu/, tf/.",
-    )
-    ap.add_argument("--output-dir", type=Path, default=None, help="Output directory (defaults to --data-root).")
-    ap.add_argument("--ipm-map", type=Path, default=None, help="Path to green IPM road map PNG.")
-    ap.add_argument("--ipm-meta", type=Path, default=None, help="Path to IPM metadata JSON.")
-    ap.add_argument("--no-dyn-attitude", action="store_true", help="Disable IMU roll/pitch compensation.")
+    add_common_io_args(ap)
+    add_sensor_rig_args(ap)
     add_lidar_args(ap)
+    ap.add_argument("--ipm-map", type=Path, default=None, help="Path to green IPM road map PNG (defaults to <output-dir>/ipm_road_map_green.png).")
+    ap.add_argument("--ipm-meta", type=Path, default=None, help="Path to IPM metadata JSON (defaults to <output-dir>/ipm_road_map_metadata.json).")
+    ap.add_argument("--no-dyn-attitude", action="store_true", help="Disable IMU roll/pitch compensation.")
     args = ap.parse_args()
 
-    out_dir = args.output_dir or args.data_root
-    ipm_map = args.ipm_map or (out_dir / "ipm_road_map_green.png")
-    ipm_meta = args.ipm_meta or (out_dir / "ipm_road_map_metadata.json")
-    if not ipm_map.is_file():
-        ipm_map = args.data_root / "ipm_road_map_green.png"
-        ipm_meta = args.data_root / "ipm_road_map_metadata.json"
+    data_dir = args.data_dir.expanduser().resolve()
+    out_dir = args.output_dir.expanduser().resolve()
+    ipm_map = (args.ipm_map or (out_dir / "ipm_road_map_green.png")).expanduser().resolve()
+    ipm_meta = (args.ipm_meta or (out_dir / "ipm_road_map_metadata.json")).expanduser().resolve()
 
-    traj = FusedTrajectory(args.data_root / "gps" / "gps.csv", args.data_root / "imu" / "imu.csv")
+    rig = resolve_rig_from_args(args, camera_names=(), require_lidar=True)
+    traj = load_fused_trajectory(data_dir, rig=rig)
+    lidar_dir = (args.lidar_dir.expanduser().resolve() if args.lidar_dir else (data_dir / "lidar"))
+
     build_lidar_and_overlay(
-        data_root=args.data_root,
+        lidar_dir=lidar_dir,
+        rig=rig,
         traj=traj,
         ipm_map_path=ipm_map,
         ipm_meta_path=ipm_meta,
