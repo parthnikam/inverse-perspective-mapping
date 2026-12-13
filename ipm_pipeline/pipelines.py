@@ -16,6 +16,7 @@ from .io import (
     PointCloudStreamWriter,
     build_sensor_rig_from_tf,
     build_sensor_rig_from_urdf,
+    find_sensor_csv,
     list_mask_files,
     load_gps_csv,
     load_imu_csv,
@@ -86,9 +87,11 @@ def load_fused_trajectory(
     rig: SensorRig | None = None,
     min_course_speed: float = 0.65,
 ) -> FusedTrajectory:
-    """Load gps/gps.csv and imu/imu.csv from data_dir and fuse into an ENU trajectory."""
-    gps_data = load_gps_csv(data_dir / "gps" / "gps.csv")
-    imu_data = load_imu_csv(data_dir / "imu" / "imu.csv")
+    """Load GPS and IMU CSVs (data.csv or gps.csv/imu.csv) from data_dir and fuse into ENU."""
+    gps_path = find_sensor_csv(data_dir / "gps", ("data.csv", "gps.csv"))
+    imu_path = find_sensor_csv(data_dir / "imu", ("data.csv", "imu.csv"))
+    gps_data = load_gps_csv(gps_path)
+    imu_data = load_imu_csv(imu_path)
     r_base_imu = rig.T_base_imu.R if rig is not None else None
     return FusedTrajectory.from_arrays(
         gps_data=gps_data,

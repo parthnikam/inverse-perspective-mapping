@@ -7,10 +7,49 @@ from pathlib import Path
 import numpy as np
 
 
+_PCD_TYPE_MAP = {
+    ("F", 4): "<f4",
+    ("F", 8): "<f8",
+    ("I", 1): "i1",
+    ("I", 2): "<i2",
+    ("I", 4): "<i4",
+    ("I", 8): "<i8",
+    ("U", 1): "u1",
+    ("U", 2): "<u2",
+    ("U", 4): "<u4",
+    ("U", 8): "<u8",
+}
+
+
+def _build_pcd_struct_dtype(
+    fields: list[str],
+    sizes: list[int],
+    types: list[str],
+    counts: list[int],
+) -> np.dtype:
+    """Construct a packed NumPy structured dtype matching PCD FIELDS/SIZE/TYPE/COUNT."""
+    n = len(fields)
+    eff_sizes = sizes if len(sizes) == n else [4] * n
+    eff_types = types if len(types) == n else ["F"] * n
+    eff_counts = counts if len(counts) == n else [1] * n
+
+    descr: list[tuple] = []
+    for name, sz, tp, cnt in zip(fields, eff_sizes, eff_types, eff_counts):
+        np_t = _PCD_TYPE_MAP.get((tp.upper(), int(sz)))
+        if np_t is None:
+            raise ValueError(f"Unsupported PCD field '{name}' with TYPE={tp!r}, SIZE={sz}")
+        if cnt == 1:
+            descr.append((name, np_t))
+        else:
+            descr.append((name, np_t, (int(cnt),)))
+    return np.dtype(descr, align=False)
+
+
 def load_pcd_xyzi(path: Path) -> np.ndarray:
-    """Read binary or ASCII .pcd file and return Nx4 float32 (x, y, z, intensity)."""
+    """Read binary or ASCII .pcd file (including mixed field types) and return Nx4 float32 (x, y, z, intensity)."""
     fields: list[str] = []
     sizes: list[int] = []
+    types: list[str] = []
     counts: list[int] = []
     n_points = 0
     data_mode = "ascii"
@@ -18,12 +57,14 @@ def load_pcd_xyzi(path: Path) -> np.ndarray:
     with path.open("rb") as f:
         while True:
             line = f.readline().decode("ascii", errors="ignore").strip()
-            if not line:
+            if not line or line.startswith("#"):
                 continue
             if line.startswith("FIELDS"):
                 fields = line.split()[1:]
             elif line.startswith("SIZE"):
                 sizes = [int(v) for v in line.split()[1:]]
+            elif line.startswith("TYPE"):
+                types = line.split()[1:]
             elif line.startswith("COUNT"):
                 counts = [int(v) for v in line.split()[1:]]
             elif line.startswith("POINTS"):
@@ -35,22 +76,36 @@ def load_pcd_xyzi(path: Path) -> np.ndarray:
         if n_points == 0:
             return np.empty((0, 4), dtype=np.float32)
 
-        n_cols = sum(counts) if counts else len(fields)
         if data_mode == "binary":
-            stride = sum(s * c for s, c in zip(sizes, counts or [1] * len(sizes))) if sizes else n_cols * 4
-            raw = f.read(n_points * stride)
-            arr = np.frombuffer(raw, dtype=np.float32).reshape(-1, n_cols)
-        else:
+            struct_dt = _build_pcd_struct_dtype(fields, sizes, types, counts)
+            raw = f.read(n_points * struct_dt.itemsize)
+            actual_pts = min(n_points, len(raw) // struct_dt.itemsize)
+            if actual_pts == 0:
+                return np.empty((0, 4), dtype=np.float32)
+            arr = np.frombuffer(raw[: actual_pts * struct_dt.itemsize], dtype=struct_dt)
+            x = arr["x"].astype(np.float32, copy=False) if "x" in fields else arr[fields[0]].astype(np.float32)
+            y = arr["y"].astype(np.float32, copy=False) if "y" in fields else arr[fields[1]].astype(np.float32)
+            z = arr["z"].astype(np.float32, copy=False) if "z" in fields else arr[fields[2]].astype(np.float32)
+            inten = (
+                arr["intensity"].astype(np.float32, copy=False)
+                if "intensity" in fields
+                else np.ones(actual_pts, dtype=np.float32)
+            )
+            out = np.column_stack((x, y, z, inten)).astype(np.float32, copy=False)
+        elif data_mode == "ascii":
+            n_cols = sum(counts) if counts else len(fields)
             arr = np.loadtxt(f, dtype=np.float32).reshape(-1, n_cols)
+            ix = fields.index("x") if "x" in fields else 0
+            iy = fields.index("y") if "y" in fields else 1
+            iz = fields.index("z") if "z" in fields else 2
+            if "intensity" in fields:
+                ii = fields.index("intensity")
+                out = arr[:, [ix, iy, iz, ii]].astype(np.float32, copy=False)
+            else:
+                out = np.column_stack((arr[:, [ix, iy, iz]], np.ones(len(arr), dtype=np.float32)))
+        else:
+            raise NotImplementedError(f"Unsupported PCD DATA mode '{data_mode}' in {path}")
 
-    ix = fields.index("x") if "x" in fields else 0
-    iy = fields.index("y") if "y" in fields else 1
-    iz = fields.index("z") if "z" in fields else 2
-    if "intensity" in fields:
-        ii = fields.index("intensity")
-        out = arr[:, [ix, iy, iz, ii]].astype(np.float32, copy=False)
-    else:
-        out = np.column_stack((arr[:, [ix, iy, iz]], np.ones(len(arr), dtype=np.float32)))
     return out[np.isfinite(out).all(axis=1)]
 
 

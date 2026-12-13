@@ -173,6 +173,8 @@ class IMUData:
     timestamps_s: np.ndarray
     angular_vel: np.ndarray  # Nx3 (gx, gy, gz) in IMU frame
     orientation_xyzw: np.ndarray  # Nx4 (qx, qy, qz, qw)
+    linear_accel: np.ndarray | None = None  # Nx3 (ax, ay, az) in IMU frame (m/s^2)
+    has_orientation: bool = True
 
 
 @dataclass(frozen=True)

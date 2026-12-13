@@ -1,6 +1,6 @@
 """Modular GPS+IMU-backed multi-camera IPM and LiDAR top-down mapping package."""
 
-from .fusion import FusedTrajectory, gaussian_smooth_1d, wgs84_to_enu
+from .fusion import FusedTrajectory, complementary_tilt_filter, gaussian_smooth_1d, wgs84_to_enu
 from .geometry import (
     R_ROS_TO_OPT,
     R_X_FWD_Y_RIGHT_Z_DOWN_TO_ROS,
@@ -91,6 +91,7 @@ __all__ = [
     "camera_enu_position",
     "camera_link_to_optical_rot",
     "colorize_ground_points",
+    "complementary_tilt_filter",
     "create_aligned_overlay",
     "estimate_local_ground_z",
     "extract_drivable_mask_from_ipm",

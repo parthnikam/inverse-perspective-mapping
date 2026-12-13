@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,29 +28,72 @@ def parse_timestamp_s(path: Path) -> float:
         raise ValueError(f"Unrecognized timestamp format in filename: {path.name}") from exc
 
 
-def _read_csv_timestamp_s(row: dict[str, str]) -> float:
-    if "timestamp_ns" in row:
-        return int(row["timestamp_ns"]) * 1e-9
-    if "timestamp" in row:
-        val = float(row["timestamp"])
-        return val * 1e-9 if val > 1e14 else val
-    raise KeyError("CSV missing 'timestamp_ns' or 'timestamp' column")
+def find_sensor_csv(sensor_dir: Path, candidates: tuple[str, ...]) -> Path:
+    """Resolve the first existing CSV file among candidate names inside sensor_dir."""
+    for name in candidates:
+        p = sensor_dir / name
+        if p.is_file():
+            return p
+    tried = ", ".join(str(sensor_dir / n) for n in candidates)
+    raise FileNotFoundError(f"Could not find sensor CSV (tried: {tried})")
+
+
+def _resolve_timestamp_indices(header: list[str]) -> tuple[str, tuple[int, ...]]:
+    col = {name.strip(): idx for idx, name in enumerate(header)}
+    if "timestamp_ns" in col:
+        return "ns", (col["timestamp_ns"],)
+    if "sec" in col and "nanosec" in col:
+        return "sec_ns", (col["sec"], col["nanosec"])
+    if "timestamp" in col:
+        return "ts", (col["timestamp"],)
+    raise KeyError(f"CSV missing timestamp column ('timestamp_ns', 'sec'+'nanosec', or 'timestamp'): {header}")
+
+
+def _parse_row_timestamp_s(row: list[str], ts_mode: str, ts_idx: tuple[int, ...]) -> float:
+    if ts_mode == "ns":
+        return int(row[ts_idx[0]]) * 1e-9
+    if ts_mode == "sec_ns":
+        return int(row[ts_idx[0]]) + int(row[ts_idx[1]]) * 1e-9
+    val = float(row[ts_idx[0]])
+    return val * 1e-9 if val > 1e14 else val
 
 
 def load_gps_csv(gps_path: Path) -> GPSData:
-    """Load gps.csv into a GPSData container."""
+    """Load ROS/plain GPS CSV (data.csv or gps.csv) into a GPSData container."""
     if not gps_path.is_file():
         raise FileNotFoundError(f"GPS CSV not found: {gps_path}")
+
     ts, lats, lons, alts = [], [], [], []
     with gps_path.open(encoding="utf-8", newline="") as f:
-        for row in csv.DictReader(f):
-            ts.append(_read_csv_timestamp_s(row))
-            lats.append(float(row["latitude"]))
-            lons.append(float(row["longitude"]))
-            alts.append(float(row.get("altitude", 0.0)))
+        reader = csv.reader(f)
+        header = next(reader, None)
+        if not header:
+            raise RuntimeError(f"GPS CSV is empty: {gps_path}")
+        col = {name.strip(): idx for idx, name in enumerate(header)}
+        ts_mode, ts_idx = _resolve_timestamp_indices(header)
+
+        i_lat = col["latitude"]
+        i_lon = col["longitude"]
+        i_alt = col.get("altitude")
+        i_status = col.get("status")
+
+        for row in reader:
+            if not row:
+                continue
+            if i_status is not None and int(float(row[i_status])) < 0:
+                continue
+            lat = float(row[i_lat])
+            lon = float(row[i_lon])
+            alt = float(row[i_alt]) if i_alt is not None else 0.0
+            if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(alt)):
+                continue
+            ts.append(_parse_row_timestamp_s(row, ts_mode, ts_idx))
+            lats.append(lat)
+            lons.append(lon)
+            alts.append(alt)
 
     if not ts:
-        raise RuntimeError(f"GPS CSV is empty: {gps_path}")
+        raise RuntimeError(f"No valid GPS fixes found in {gps_path}")
     return GPSData(
         timestamps_s=np.asarray(ts, dtype=np.float64),
         latitude=np.asarray(lats, dtype=np.float64),
@@ -59,27 +103,91 @@ def load_gps_csv(gps_path: Path) -> GPSData:
 
 
 def load_imu_csv(imu_path: Path) -> IMUData:
-    """Load imu.csv into an IMUData container."""
+    """Load ROS/plain IMU CSV (data.csv or imu.csv) into an IMUData container."""
     if not imu_path.is_file():
         raise FileNotFoundError(f"IMU CSV not found: {imu_path}")
-    ts, gx, gy, gz, qx, qy, qz, qw = [], [], [], [], [], [], [], []
+
+    ts, gx, gy, gz = [], [], [], []
+    qx, qy, qz, qw = [], [], [], []
+    ax, ay, az = [], [], []
+    has_cov_invalid = False
+
     with imu_path.open(encoding="utf-8", newline="") as f:
-        for row in csv.DictReader(f):
-            ts.append(_read_csv_timestamp_s(row))
-            gx.append(float(row.get("angular_x", 0.0)))
-            gy.append(float(row.get("angular_y", 0.0)))
-            gz.append(float(row["angular_z"]))
-            qx.append(float(row["orientation_x"]))
-            qy.append(float(row["orientation_y"]))
-            qz.append(float(row["orientation_z"]))
-            qw.append(float(row["orientation_w"]))
+        reader = csv.reader(f)
+        header = next(reader, None)
+        if not header:
+            raise RuntimeError(f"IMU CSV is empty: {imu_path}")
+        col = {name.strip(): idx for idx, name in enumerate(header)}
+        ts_mode, ts_idx = _resolve_timestamp_indices(header)
+
+        igx = col.get("angular_velocity_x", col.get("angular_x"))
+        igy = col.get("angular_velocity_y", col.get("angular_y"))
+        igz = col.get("angular_velocity_z", col.get("angular_z"))
+        if igz is None:
+            raise KeyError(f"IMU CSV missing angular velocity Z column: {header}")
+
+        iqx = col.get("orientation_x")
+        iqy = col.get("orientation_y")
+        iqz = col.get("orientation_z")
+        iqw = col.get("orientation_w")
+        i_ocov = col.get("orientation_covariance")
+
+        iax = col.get("linear_acceleration_x")
+        iay = col.get("linear_acceleration_y")
+        iaz = col.get("linear_acceleration_z")
+        has_accel = iax is not None and iay is not None and iaz is not None
+
+        for idx, row in enumerate(reader):
+            if not row:
+                continue
+            if idx == 0 and i_ocov is not None:
+                cov_str = row[i_ocov].strip()
+                if cov_str.startswith("[-1"):
+                    has_cov_invalid = True
+
+            ts.append(_parse_row_timestamp_s(row, ts_mode, ts_idx))
+            gx.append(float(row[igx]) if igx is not None else 0.0)
+            gy.append(float(row[igy]) if igy is not None else 0.0)
+            gz.append(float(row[igz]))
+
+            if iqx is not None and iqy is not None and iqz is not None and iqw is not None:
+                qx.append(float(row[iqx]))
+                qy.append(float(row[iqy]))
+                qz.append(float(row[iqz]))
+                qw.append(float(row[iqw]))
+            else:
+                qx.append(0.0)
+                qy.append(0.0)
+                qz.append(0.0)
+                qw.append(1.0)
+
+            if has_accel:
+                ax.append(float(row[iax]))  # type: ignore[arg-type]
+                ay.append(float(row[iay]))  # type: ignore[arg-type]
+                az.append(float(row[iaz]))  # type: ignore[arg-type]
 
     if not ts:
         raise RuntimeError(f"IMU CSV is empty: {imu_path}")
+
+    quat = np.column_stack((qx, qy, qz, qw)).astype(np.float64)
+    all_identity_quat = bool(
+        np.all(quat[:, 0] == 0.0)
+        and np.all(quat[:, 1] == 0.0)
+        and np.all(quat[:, 2] == 0.0)
+    )
+    has_orientation = (
+        not has_cov_invalid
+        and not all_identity_quat
+        and iqx is not None
+    )
+    linear_accel = np.column_stack((ax, ay, az)).astype(np.float64) if has_accel else None
+
     return IMUData(
         timestamps_s=np.asarray(ts, dtype=np.float64),
         angular_vel=np.column_stack((gx, gy, gz)).astype(np.float64),
-        orientation_xyzw=np.column_stack((qx, qy, qz, qw)).astype(np.float64),
+        orientation_xyzw=quat,
+        linear_accel=linear_accel,
+        has_orientation=has_orientation,
     )
 
 

@@ -2,6 +2,7 @@
 
 from .calibration import build_camera_config, resolve_camera_intrinsics
 from .datasets import (
+    find_sensor_csv,
     infer_image_dimensions,
     list_mask_files,
     load_gps_csv,
@@ -21,6 +22,7 @@ __all__ = [
     "build_camera_config",
     "build_sensor_rig_from_tf",
     "build_sensor_rig_from_urdf",
+    "find_sensor_csv",
     "infer_cam_convention_from_link",
     "infer_image_dimensions",
     "list_mask_files",

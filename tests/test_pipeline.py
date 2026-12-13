@@ -253,6 +253,53 @@ camera_matrix:
         _, _, yaw, _, _ = traj.pose_at(t0 + 5.0)
         self.assertAlmostEqual(math.degrees(yaw), 45.0, delta=1.0)
 
+    def test_ros_csv_no_orientation_uses_complementary_tilt(self) -> None:
+        from ipm_pipeline import load_fused_trajectory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "gps").mkdir()
+            (data_dir / "imu").mkdir()
+
+            t0 = 1797154602.0
+            m_per_deg = 111319.49
+            with (data_dir / "gps" / "data.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["timestamp_ns", "sec", "nanosec", "status", "latitude", "longitude", "altitude"])
+                for i in range(50):
+                    t = t0 + i * 0.2
+                    lon = 77.5 + (1.0 * (t - t0)) / (m_per_deg * math.cos(math.radians(13.12)))
+                    w.writerow([int(round(t * 1e9)), int(t), int((t % 1) * 1e9), 0, 13.12, lon, 817.0])
+
+            # Simulate a 3 deg pitch-down bump around t = 5.0s with dummy orientation=[0,0,0,1] & cov=-1
+            with (data_dir / "imu" / "data.csv").open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow([
+                    "timestamp_ns", "orientation_x", "orientation_y", "orientation_z", "orientation_w",
+                    "orientation_covariance", "angular_velocity_x", "angular_velocity_y", "angular_velocity_z",
+                    "linear_acceleration_x", "linear_acceleration_y", "linear_acceleration_z",
+                ])
+                prev_pitch = 0.0
+                for i in range(1000):
+                    t = t0 + i * 0.01
+                    pitch_rad = math.radians(3.0) * math.exp(-0.5 * ((t - t0 - 5.5) / 0.6) ** 2)
+                    gy = (pitch_rad - prev_pitch) / 0.01 if i > 0 else 0.0
+                    prev_pitch = pitch_rad
+                    ax = -9.81 * math.sin(pitch_rad)
+                    az = 9.81 * math.cos(pitch_rad)
+                    w.writerow([
+                        int(round(t * 1e9)), 0.0, 0.0, 0.0, 1.0,
+                        "[-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]",
+                        0.0, gy, 0.0, ax, 0.0, az,
+                    ])
+
+            traj = load_fused_trajectory(data_dir)
+            _, _, _, roll_flat, pitch_flat = traj.pose_at(t0 + 2.0)
+            _, _, _, roll_bump, pitch_bump = traj.pose_at(t0 + 5.5)
+            self.assertAlmostEqual(roll_flat, 0.0, places=3)
+            self.assertAlmostEqual(roll_bump, 0.0, places=3)
+            self.assertAlmostEqual(pitch_bump - pitch_flat, math.radians(3.0), delta=math.radians(0.25))
+
     def test_cli_requires_explicit_paths(self) -> None:
         for script in ("run_full_pipeline.py", "build_campus_ipm_map.py", "lidar_topdown_overlay.py", "segment_lidar_ground_plane.py"):
             proc = subprocess.run(
@@ -352,6 +399,42 @@ camera_matrix:
             )
             self.assertEqual(l_res.returncode, 0, msg=l_res.stdout + "\n" + l_res.stderr)
             self.assertTrue((standalone_out / "lidar_ipm_overlay.png").is_file())
+
+    def test_mixed_dtype_livox_binary_pcd_and_mismatched_counts(self) -> None:
+        dt = np.dtype([
+            ("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("intensity", "<f4"),
+            ("tag", "u1"), ("line", "u1"), ("timestamp", "<f8"),
+        ], align=False)
+        pts = np.zeros(5, dtype=dt)
+        pts["x"] = [1.0, 2.0, 3.0, 4.0, 5.0]
+        pts["y"] = [-1.0, 0.0, 1.0, 0.5, -0.5]
+        pts["z"] = [-0.5, -0.5, 0.2, 0.3, -0.4]
+        pts["intensity"] = [10.0, 20.0, 30.0, 40.0, 50.0]
+        pts["tag"] = 16
+        pts["line"] = [0, 1, 2, 3, 0]
+        pts["timestamp"] = 1797154602.8e9
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pcd_path = Path(tmp) / "livox_sample.pcd"
+            header = (
+                "# .PCD v0.7 - Point Cloud Data file format\n"
+                "VERSION 0.7\n"
+                "FIELDS x y z intensity tag line timestamp\n"
+                "SIZE 4 4 4 4 1 1 8\n"
+                "TYPE F F F F U U F\n"
+                "COUNT 1 1 1 1 1 1 1\n"
+                "WIDTH 5\n"
+                "HEIGHT 1\n"
+                "VIEWPOINT 0 0 0 1 0 0 0\n"
+                "POINTS 5\n"
+                "DATA binary\n"
+            ).encode("ascii")
+            pcd_path.write_bytes(header + pts.tobytes())
+            loaded = load_pcd_xyzi(pcd_path)
+            self.assertEqual(loaded.shape, (5, 4))
+            self.assertEqual(loaded.dtype, np.float32)
+            self.assertTrue(np.allclose(loaded[:, 0], [1.0, 2.0, 3.0, 4.0, 5.0]))
+            self.assertTrue(np.allclose(loaded[:, 3], [10.0, 20.0, 30.0, 40.0, 50.0]))
 
 
 if __name__ == "__main__":

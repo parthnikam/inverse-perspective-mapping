@@ -35,8 +35,8 @@ ipm/
 All paths are passed explicitly on the CLI (no hardcoded default dataset paths):
 
 - `--data-dir`: Parent dataset directory containing:
-  - `gps/gps.csv` (`timestamp_ns`, `latitude`, `longitude`, `altitude`)
-  - `imu/imu.csv` (`timestamp_ns`, `angular_z` [and optional `angular_x`, `angular_y`], `orientation_x/y/z/w`)
+  - `gps/data.csv` (or `gps/gps.csv`) with `timestamp_ns`, `latitude`, `longitude`, `altitude` (and optional `status`)
+  - `imu/data.csv` (or `imu/imu.csv`) with `timestamp_ns`, `angular_velocity_{x,y,z}` (or `angular_z`), `linear_acceleration_{x,y,z}`, `orientation_{x,y,z,w}`
   - `lidar/*.pcd` (timestamped binary or ASCII PCD scans)
   - Optional `camera_info/` or per-camera folders (`zed_left/camera_info.yaml`, `zed_right/camera_info.yaml`, `camera_info/calibration.json`, etc.)
 - `--left-masks` / `--right-masks`: Separate directories containing timestamped road masks (`*.jpg` / `*.png`) for the left and right cameras (additional cameras can be passed via `--camera NAME=DIR`).

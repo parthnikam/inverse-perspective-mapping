@@ -56,8 +56,61 @@ def gaussian_smooth_1d(values: np.ndarray, sigma_samples: float) -> np.ndarray:
     return np.convolve(padded, kernel, mode="valid")
 
 
+def complementary_tilt_filter(
+    t_imu: np.ndarray,
+    gx_base: np.ndarray,
+    gy_base: np.ndarray,
+    accel_base_corr: np.ndarray,
+    tau_s: float = 1.5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fuse non-uniform-rate 3-axis gyro and accelerometer specific force into (roll, pitch) rad.
+
+    Uses exact exponential decay `alpha = exp(-dt / tau)` so bursty/non-uniform IMU
+    timestamps retain a consistent cutoff frequency.
+    """
+    ax = accel_base_corr[:, 0]
+    ay = accel_base_corr[:, 1]
+    az = accel_base_corr[:, 2]
+
+    # ROS body (+X fwd, +Y left, +Z up):
+    # gravity reaction at (roll phi, pitch theta) is [-g sin(theta), g cos(theta) sin(phi), g cos(theta) cos(phi)].
+    roll_acc = np.arctan2(ay, az)
+    pitch_acc = np.arctan2(-ax, np.hypot(ay, az))
+
+    if len(t_imu) < 2:
+        return roll_acc, pitch_acc
+
+    dt = np.maximum(np.diff(t_imu), 0.0)
+    alpha = np.exp(-dt / max(tau_s, 1e-3))
+    one_m_a = 1.0 - alpha
+
+    gx_mid = 0.5 * (gx_base[1:] + gx_base[:-1]) * dt
+    gy_mid = 0.5 * (gy_base[1:] + gy_base[:-1]) * dt
+
+    init_n = min(200, len(roll_acc))
+    r_cur = float(np.median(roll_acc[:init_n]))
+    p_cur = float(np.median(pitch_acc[:init_n]))
+    r_out = [r_cur]
+    p_out = [p_cur]
+
+    for ak, bk, dx, dy, rk, pk in zip(
+        alpha.tolist(),
+        one_m_a.tolist(),
+        gx_mid.tolist(),
+        gy_mid.tolist(),
+        roll_acc[1:].tolist(),
+        pitch_acc[1:].tolist(),
+    ):
+        r_cur = ak * (r_cur + dx) + bk * rk
+        p_cur = ak * (p_cur + dy) + bk * pk
+        r_out.append(r_cur)
+        p_out.append(p_cur)
+
+    return np.asarray(r_out, dtype=np.float64), np.asarray(p_out, dtype=np.float64)
+
+
 class FusedTrajectory:
-    """Fuses ENU GPS positions with high-rate IMU gyro/attitude for timestamped pose queries."""
+    """Fuses ENU GPS positions with high-rate IMU gyro/accel/attitude for timestamped pose queries."""
 
     def __init__(
         self,
@@ -92,16 +145,14 @@ class FusedTrajectory:
 
         if r_base_imu is not None:
             r_bi = np.asarray(r_base_imu, dtype=np.float64).reshape(3, 3)
-            gz_arr = (ang_vel @ r_bi.T)[:, 2]
+            ang_base = ang_vel @ r_bi.T
         else:
             r_bi = None
-            gz_arr = ang_vel[:, 2]
+            ang_base = ang_vel
 
-        roll_raw, pitch_raw = imu_quat_to_base_roll_pitch(quat, r_base_imu=r_bi)
-        self.dyn_roll = np.clip(roll_raw - float(np.median(roll_raw)), -math.radians(5.0), math.radians(5.0))
-        self.dyn_pitch = np.clip(pitch_raw - float(np.median(pitch_raw)), -math.radians(5.0), math.radians(5.0))
+        gx_base, gy_base, gz_arr = ang_base[:, 0], ang_base[:, 1], ang_base[:, 2]
 
-        dt_imu = np.diff(self.t_imu)
+        dt_imu = np.maximum(np.diff(self.t_imu), 0.0)
         gyro_int = np.r_[0.0, np.cumsum(0.5 * (gz_arr[1:] + gz_arr[:-1]) * dt_imu)]
 
         de = np.diff(east_raw)
@@ -137,6 +188,34 @@ class FusedTrajectory:
         yaw_at_move = np.interp(t_move, self.t_imu, self.yaw_imu)
         yaw_err = np.arctan2(np.sin(gps_course - yaw_at_move), np.cos(gps_course - yaw_at_move))
         self.heading_rmse_deg = float(np.sqrt(np.mean(np.degrees(yaw_err) ** 2)))
+
+        if imu_data.has_orientation:
+            roll_raw, pitch_raw = imu_quat_to_base_roll_pitch(quat, r_base_imu=r_bi)
+        elif imu_data.linear_accel is not None:
+            accel_arr = np.asarray(imu_data.linear_accel, dtype=np.float64)[order]
+            accel_base = (accel_arr @ r_bi.T) if r_bi is not None else accel_arr.copy()
+
+            # Compensate longitudinal (dv/dt) and centripetal (v * yaw_rate) accelerations
+            # Use raw ENU differences so edge position-padding does not induce artificial boundary accel.
+            spd_smooth = gaussian_smooth_1d(spd, 2.0)
+            v_imu = np.interp(self.t_imu, t_mid, spd_smooth)
+            a_long_gps = np.gradient(spd_smooth, t_mid) if len(t_mid) >= 2 else np.zeros_like(t_mid)
+            a_long_imu = np.interp(self.t_imu, t_mid, a_long_gps) if len(t_mid) >= 2 else np.zeros_like(self.t_imu)
+            gz_unbiased = gz_arr - self.gyro_bias_rad_s
+
+            accel_corr = accel_base.copy()
+            accel_corr[:, 0] -= a_long_imu
+            accel_corr[:, 1] -= v_imu * gz_unbiased
+
+            roll_raw, pitch_raw = complementary_tilt_filter(
+                self.t_imu, gx_base, gy_base, accel_corr, tau_s=1.5
+            )
+        else:
+            roll_raw = np.zeros_like(self.t_imu)
+            pitch_raw = np.zeros_like(self.t_imu)
+
+        self.dyn_roll = np.clip(roll_raw - float(np.median(roll_raw)), -math.radians(5.0), math.radians(5.0))
+        self.dyn_pitch = np.clip(pitch_raw - float(np.median(pitch_raw)), -math.radians(5.0), math.radians(5.0))
 
     @classmethod
     def from_arrays(
