@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Sequence
 
@@ -20,13 +20,14 @@ from .io import (
     list_mask_files,
     load_gps_csv,
     load_imu_csv,
+    load_labeled_pointcloud,
     load_pcd_xyzi,
     parse_timestamp_s,
     read_grayscale_mask,
     write_image,
     write_json,
 )
-from .ipm import IPMGridAccumulator, clean_road_map_uniform_width, stylize_green_black
+from .ipm import IPMGridAccumulator, stylize_green_black
 from .lidar import (
     LidarGridAccumulator,
     colorize_ground_points,
@@ -34,12 +35,15 @@ from .lidar import (
     estimate_local_ground_z,
     extract_drivable_mask_from_ipm,
     fit_local_ground_plane,
+    fit_local_ground_plane_with_status,
     level_points_to_enu,
     remap_raster_to_grid,
+    statistical_outlier_removal,
     transform_scan_to_level,
     voxel_downsample_labeled,
 )
-from .types import CameraConfig, GeoGridSpec, SensorRig
+from .geometry import rot_x, rot_y
+from .types import CameraConfig, CameraExtrinsics, GeoGridSpec, SensorRig
 
 
 @dataclass(frozen=True)
@@ -101,21 +105,104 @@ def load_fused_trajectory(
     )
 
 
+def calibrate_camera_heights_from_lidar(
+    cameras: Sequence[CameraMaskInput],
+    rig: SensorRig,
+    traj: FusedTrajectory,
+    lidar_dir: Path,
+    *,
+    max_scans: int = 25,
+    use_dyn_attitude: bool = True,
+) -> list[CameraMaskInput]:
+    """Refine each camera's height_above_ground using LiDAR ground-plane fits when available."""
+    if not rig.has_lidar or not lidar_dir.is_dir():
+        return list(cameras)
+
+    all_pcds = sorted(lidar_dir.glob("*.pcd"))
+    if not all_pcds:
+        return list(cameras)
+
+    t_start = max(float(traj.t_gps[0]), float(traj.t_imu[0]))
+    t_end = min(float(traj.t_gps[-1]), float(traj.t_imu[-1]))
+    valid_pcds = [p for p in all_pcds if t_start <= parse_timestamp_s(p) <= t_end]
+    if not valid_pcds:
+        return list(cameras)
+
+    if len(valid_pcds) > max_scans:
+        indices = np.linspace(0, len(valid_pcds) - 1, max_scans, dtype=int)
+        sampled_pcds = [valid_pcds[int(i)] for i in indices]
+    else:
+        sampled_pcds = valid_pcds
+
+    fitted_planes: list[tuple[float, float, float, float, float]] = []
+    for pcd_path in sampled_pcds:
+        pts_xyzi = load_pcd_xyzi(pcd_path)
+        if len(pts_xyzi) < 50:
+            continue
+        ts = parse_timestamp_s(pcd_path)
+        _, _, _, dyn_roll, dyn_pitch = traj.pose_at(ts)
+        if not use_dyn_attitude:
+            dyn_roll, dyn_pitch = 0.0, 0.0
+        pts_level = transform_scan_to_level(
+            pts_xyzi[:, :3], rig.T_base_lidar, rig.gps_in_base, dyn_roll, dyn_pitch
+        )
+        a_g, b_g, c_g, ok = fit_local_ground_plane_with_status(pts_level)
+        if ok:
+            fitted_planes.append((a_g, b_g, c_g, dyn_roll, dyn_pitch))
+
+    if not fitted_planes:
+        return list(cameras)
+
+    calibrated: list[CameraMaskInput] = []
+    for cam in cameras:
+        t_cam_base = rig.camera_transforms.get(cam.name)
+        if t_cam_base is None:
+            calibrated.append(cam)
+            continue
+
+        rel_cam = t_cam_base.t - rig.gps_in_base
+        heights: list[float] = []
+        for a_g, b_g, c_g, r_att, p_att in fitted_planes:
+            cam_level = (rot_y(p_att) @ rot_x(r_att)) @ rel_cam
+            z_ground = a_g * float(cam_level[0]) + b_g * float(cam_level[1]) + c_g
+            h_est = float(cam_level[2] - z_ground)
+            if 0.10 <= h_est <= 3.5:
+                heights.append(h_est)
+
+        if not heights:
+            calibrated.append(cam)
+            continue
+
+        h_lidar = float(np.median(heights))
+        old_h = cam.config.height_above_ground
+        if abs(h_lidar - old_h) > 0.005:
+            print(
+                f"[Calibration:{cam.name}] Refined height_above_ground: "
+                f"{old_h:.3f} m -> {h_lidar:.3f} m (from {len(heights)} LiDAR ground fits)"
+            )
+        new_ext = replace(cam.config.extrinsics, height_above_ground=h_lidar)
+        new_cfg = replace(cam.config, extrinsics=new_ext)
+        calibrated.append(replace(cam, config=new_cfg))
+
+    return calibrated
+
+
 def build_ipm_road_map(
     cameras: Sequence[CameraMaskInput],
     traj: FusedTrajectory,
     output_dir: Path,
     *,
     output_name: str = "ipm_road_map_green.png",
-    cleaned_name: str = "cleaned_map.png",
     meta_name: str = "ipm_road_map_metadata.json",
     resolution: float = 0.05,
     fwd_min: float = 1.8,
     fwd_max: float = 13.5,
     lat: float = 11.0,
-    prob_threshold: float = 0.40,
+    prob_threshold: float = 0.50,
     min_mask_frac: float = 0.12,
-    close_m: float = 2.0,
+    close_m: float = 0.25,
+    edge_sigma_px: float = 0.0,
+    max_gsd_m: float = 0.25,
     use_dyn_attitude: bool = True,
     max_frames: int | None = None,
     debug_dir: Path | None = None,
@@ -170,6 +257,7 @@ def build_ipm_road_map(
                 fwd_max=fwd_max,
                 lat_half=lat,
                 use_dyn_attitude=use_dyn_attitude,
+                max_gsd_m=max_gsd_m,
             )
             cam_track.append(cam_rc)
             cam_used += 1
@@ -208,17 +296,13 @@ def build_ipm_road_map(
         seen_crop,
         prob_threshold=prob_threshold,
         close_m=close_m,
+        edge_sigma_px=edge_sigma_px,
         padding_px=pad_out,
         resolution_m=resolution,
     )
 
     out_path = output_dir / output_name
     write_image(out_path, green_map)
-
-    cleaned_map, avg_width_px = clean_road_map_uniform_width(green_map)
-    cleaned_path = output_dir / cleaned_name
-    write_image(cleaned_path, cleaned_map)
-    avg_width_m = avg_width_px * resolution
 
     grid_spec = acc.grid_spec_for_crop(
         r0=r0,
@@ -230,9 +314,6 @@ def build_ipm_road_map(
 
     meta = {
         "output_image": str(out_path),
-        "cleaned_map": str(cleaned_path),
-        "average_road_width_m": round(avg_width_m, 4),
-        "average_road_width_px": round(avg_width_px, 2),
         "width_px": grid_spec.width_px,
         "height_px": grid_spec.height_px,
         "resolution_m_per_px": grid_spec.resolution_m_per_px,
@@ -266,10 +347,6 @@ def build_ipm_road_map(
     print(
         f"[IPM] Done: {total_used}/{total_frames} frames across {len(cameras)} camera(s) "
         f"-> {out_path} ({grid_spec.width_px}x{grid_spec.height_px})"
-    )
-    print(
-        f"[IPM] Cleaned uniform-width map (avg width={avg_width_m:.2f} m / {avg_width_px:.1f} px) "
-        f"-> {cleaned_path}"
     )
     return out_path, meta_path, meta
 
@@ -352,7 +429,7 @@ def build_lidar_and_overlay(
         z_rel = pts_level[:, 2] - ground_z
 
         r2 = pts_level[:, 0] ** 2 + pts_level[:, 1] ** 2
-        keep = (r2 >= min_r2) & (r2 <= max_r2) & (z_rel >= -0.5) & (z_rel <= 8.0)
+        keep = (r2 >= min_r2) & (r2 <= max_r2) & (z_rel >= -0.5)
         if not np.any(keep):
             continue
 
@@ -411,23 +488,33 @@ def segment_and_stitch_pointclouds(
     output_path: Path,
     *,
     ground_only_path: Path | None = None,
+    raw_ground_path: Path | None = None,
     per_scan_dir: Path | None = None,
     min_range: float = 1.5,
     max_range: float = 35.0,
-    z_min: float = -0.5,
-    z_max: float = 8.0,
+    z_min: float | None = -0.5,
+    z_max: float | None = None,
     ground_z_min: float = -0.5,
-    ground_z_max: float = 0.30,
+    ground_z_max: float = 0.12,
     road_alpha_threshold: float = 0.5,
     ground_label: int = 1,
     stride: int = 1,
     max_scans: int | None = None,
     use_dyn_attitude: bool = True,
     voxel_size: float = 0.0,
+    enable_sor: bool = True,
+    sor_mean_k: int = 50,
+    sor_std_mul: float = 1.0,
 ) -> dict:
-    """Segment LiDAR ground plane overlapping the IPM drivable area and stitch into one point cloud."""
+    """Segment LiDAR ground plane overlapping IPM map, run SOR on ground points, and stitch with full-height scans."""
     if not lidar_dir.is_dir():
         raise FileNotFoundError(f"LiDAR directory not found: {lidar_dir}")
+
+    ext = output_path.suffix.lower() or ".pcd"
+    if ground_only_path is None:
+        ground_only_path = output_path.with_name(f"ground_plane_cleaned{ext}")
+    if raw_ground_path is None:
+        raw_ground_path = output_path.with_name(f"ground_plane_raw{ext}")
 
     ipm_bgr, ipm_grid = load_ipm_raster_and_grid(ipm_map_path, ipm_meta_path)
     drivable_mask = extract_drivable_mask_from_ipm(ipm_bgr, road_alpha_threshold=road_alpha_threshold)
@@ -451,36 +538,43 @@ def segment_and_stitch_pointclouds(
     raw_points = 0
     raw_ground_points = 0
 
-    buf_xyz: list[np.ndarray] = []
-    buf_int: list[np.ndarray] = []
-    buf_lbl: list[np.ndarray] = []
-    buf_count = 0
-    flush_threshold = 2_000_000
-    downsampled_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    ng_buf_xyz: list[np.ndarray] = []
+    ng_buf_int: list[np.ndarray] = []
+    ng_buf_lbl: list[np.ndarray] = []
+    ng_buf_count = 0
+    ng_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
 
-    def _flush_voxel_buffer() -> None:
-        nonlocal buf_count
-        if not buf_xyz:
-            return
+    gp_buf_xyz: list[np.ndarray] = []
+    gp_buf_int: list[np.ndarray] = []
+    gp_buf_lbl: list[np.ndarray] = []
+    gp_buf_count = 0
+    gp_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+
+    flush_threshold = 2_000_000
+
+    def _flush_buffer(
+        b_xyz: list[np.ndarray],
+        b_int: list[np.ndarray],
+        b_lbl: list[np.ndarray],
+        out_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    ) -> int:
+        if not b_xyz:
+            return 0
         vx, vi, vl, _ = voxel_downsample_labeled(
-            np.concatenate(buf_xyz, axis=0),
-            np.concatenate(buf_int, axis=0),
-            np.concatenate(buf_lbl, axis=0),
+            np.concatenate(b_xyz, axis=0),
+            np.concatenate(b_int, axis=0),
+            np.concatenate(b_lbl, axis=0),
             voxel_size=voxel_size,
             ground_label=ground_label,
         )
-        downsampled_chunks.append((vx, vi, vl))
-        buf_xyz.clear()
-        buf_int.clear()
-        buf_lbl.clear()
-        buf_count = 0
+        out_chunks.append((vx, vi, vl))
+        b_xyz.clear()
+        b_int.clear()
+        b_lbl.clear()
+        return 0
 
     stream_writer = PointCloudStreamWriter(output_path) if voxel_size <= 0.0 else None
-    ground_writer = (
-        PointCloudStreamWriter(ground_only_path)
-        if (ground_only_path is not None and voxel_size <= 0.0)
-        else None
-    )
+    raw_ground_writer = PointCloudStreamWriter(raw_ground_path) if voxel_size <= 0.0 else None
 
     try:
         for idx, pcd_path in enumerate(pcds):
@@ -502,7 +596,11 @@ def segment_and_stitch_pointclouds(
             z_rel = pts_level[:, 2] - (a_g * pts_level[:, 0] + b_g * pts_level[:, 1] + c_g)
 
             r2 = pts_level[:, 0] ** 2 + pts_level[:, 1] ** 2
-            keep = (r2 >= min_r2) & (r2 <= max_r2) & (z_rel >= z_min) & (z_rel <= z_max)
+            keep = (r2 >= min_r2) & (r2 <= max_r2)
+            if z_min is not None:
+                keep &= z_rel >= z_min
+            if z_max is not None:
+                keep &= z_rel <= z_max
             if not np.any(keep):
                 continue
 
@@ -523,6 +621,7 @@ def segment_and_stitch_pointclouds(
 
             on_ground = (z_keep >= ground_z_min) & (z_keep <= ground_z_max)
             is_ground_plane = on_ground & in_drivable
+            not_ground = ~is_ground_plane
             labels = np.where(is_ground_plane, ground_label, 0).astype(np.uint32)
 
             if per_scan_dir is not None or stream_writer is not None:
@@ -533,22 +632,33 @@ def segment_and_stitch_pointclouds(
                 with PointCloudStreamWriter(scan_out) as sw:
                     sw.write_chunk(xyz_world, inten_keep, labels, rgb)
 
-            if stream_writer is not None:
-                stream_writer.write_chunk(xyz_world, inten_keep, labels, rgb)
-                if ground_writer is not None and np.any(is_ground_plane):
-                    ground_writer.write_chunk(
+            if stream_writer is not None and raw_ground_writer is not None:
+                if np.any(not_ground):
+                    stream_writer.write_chunk(
+                        xyz_world[not_ground], inten_keep[not_ground], labels[not_ground], rgb[not_ground]
+                    )
+                if np.any(is_ground_plane):
+                    raw_ground_writer.write_chunk(
                         xyz_world[is_ground_plane],
                         inten_keep[is_ground_plane],
                         labels[is_ground_plane],
                         rgb[is_ground_plane],
                     )
             else:
-                buf_xyz.append(xyz_world)
-                buf_int.append(inten_keep)
-                buf_lbl.append(labels)
-                buf_count += len(xyz_world)
-                if buf_count >= flush_threshold:
-                    _flush_voxel_buffer()
+                if np.any(not_ground):
+                    ng_buf_xyz.append(xyz_world[not_ground])
+                    ng_buf_int.append(inten_keep[not_ground])
+                    ng_buf_lbl.append(labels[not_ground])
+                    ng_buf_count += int(not_ground.sum())
+                    if ng_buf_count >= flush_threshold:
+                        ng_buf_count = _flush_buffer(ng_buf_xyz, ng_buf_int, ng_buf_lbl, ng_chunks)
+                if np.any(is_ground_plane):
+                    gp_buf_xyz.append(xyz_world[is_ground_plane])
+                    gp_buf_int.append(inten_keep[is_ground_plane])
+                    gp_buf_lbl.append(labels[is_ground_plane])
+                    gp_buf_count += int(is_ground_plane.sum())
+                    if gp_buf_count >= flush_threshold:
+                        gp_buf_count = _flush_buffer(gp_buf_xyz, gp_buf_int, gp_buf_lbl, gp_chunks)
 
             scans_used += 1
             raw_points += len(xyz_world)
@@ -565,51 +675,105 @@ def segment_and_stitch_pointclouds(
             raise RuntimeError("No LiDAR points overlapped GPS/IMU timestamps.")
 
         if voxel_size > 0.0:
-            _flush_voxel_buffer()
-            final_xyz, final_int, final_lbl, final_rgb = voxel_downsample_labeled(
-                np.concatenate([c[0] for c in downsampled_chunks], axis=0),
-                np.concatenate([c[1] for c in downsampled_chunks], axis=0),
-                np.concatenate([c[2] for c in downsampled_chunks], axis=0),
-                voxel_size=voxel_size,
-                ground_label=ground_label,
-            )
-            with PointCloudStreamWriter(output_path) as sw:
-                sw.write_chunk(final_xyz, final_int, final_lbl, final_rgb)
-                final_total = sw.count
+            _flush_buffer(ng_buf_xyz, ng_buf_int, ng_buf_lbl, ng_chunks)
+            _flush_buffer(gp_buf_xyz, gp_buf_int, gp_buf_lbl, gp_chunks)
 
-            is_gp_final = final_lbl == ground_label
-            final_ground = int(is_gp_final.sum())
+            if ng_chunks:
+                ng_xyz, ng_int, ng_lbl, ng_rgb = voxel_downsample_labeled(
+                    np.concatenate([c[0] for c in ng_chunks], axis=0),
+                    np.concatenate([c[1] for c in ng_chunks], axis=0),
+                    np.concatenate([c[2] for c in ng_chunks], axis=0),
+                    voxel_size=voxel_size,
+                    ground_label=ground_label,
+                )
+            else:
+                ng_xyz = np.empty((0, 3), dtype=np.float32)
+                ng_int = np.empty((0,), dtype=np.float32)
+                ng_lbl = np.empty((0,), dtype=np.uint32)
+                ng_rgb = np.empty((0, 3), dtype=np.uint8)
 
-            if ground_only_path is not None:
-                with PointCloudStreamWriter(ground_only_path) as gw:
-                    gw.write_chunk(
-                        final_xyz[is_gp_final],
-                        final_int[is_gp_final],
-                        final_lbl[is_gp_final],
-                        final_rgb[is_gp_final],
-                    )
+            if gp_chunks:
+                g_xyz, g_int, g_lbl, g_rgb = voxel_downsample_labeled(
+                    np.concatenate([c[0] for c in gp_chunks], axis=0),
+                    np.concatenate([c[1] for c in gp_chunks], axis=0),
+                    np.concatenate([c[2] for c in gp_chunks], axis=0),
+                    voxel_size=voxel_size,
+                    ground_label=ground_label,
+                )
+            else:
+                g_xyz = np.empty((0, 3), dtype=np.float32)
+                g_int = np.empty((0,), dtype=np.float32)
+                g_lbl = np.empty((0,), dtype=np.uint32)
+                g_rgb = np.empty((0, 3), dtype=np.uint8)
+
+            with PointCloudStreamWriter(raw_ground_path) as rgw:
+                rgw.write_chunk(g_xyz, g_int, g_lbl, g_rgb)
+                raw_ground_saved = rgw.count
         else:
-            final_total = stream_writer.close() if stream_writer is not None else raw_points
-            final_ground = ground_writer.close() if ground_writer is not None else raw_ground_points
+            assert raw_ground_writer is not None
+            raw_ground_saved = raw_ground_writer.close()
+            if raw_ground_saved > 0:
+                g_xyz, g_int, g_lbl, g_rgb = load_labeled_pointcloud(raw_ground_path)
+            else:
+                g_xyz = np.empty((0, 3), dtype=np.float32)
+                g_int = np.empty((0,), dtype=np.float32)
+                g_lbl = np.empty((0,), dtype=np.uint32)
+                g_rgb = np.empty((0, 3), dtype=np.uint8)
+
+        if enable_sor and len(g_xyz) > 0:
+            inliers = statistical_outlier_removal(g_xyz, mean_k=sor_mean_k, std_dev_mul=sor_std_mul)
+            g_xyz_clean = g_xyz[inliers]
+            g_int_clean = g_int[inliers]
+            g_lbl_clean = g_lbl[inliers]
+            g_rgb_clean = g_rgb[inliers]
+            print(
+                f"[SOR] Ground plane filtered: {len(g_xyz):,} -> {len(g_xyz_clean):,} pts "
+                f"(removed {len(g_xyz) - len(g_xyz_clean):,} outliers, mean_k={sor_mean_k}, std_mul={sor_std_mul})"
+            )
+        else:
+            g_xyz_clean, g_int_clean, g_lbl_clean, g_rgb_clean = g_xyz, g_int, g_lbl, g_rgb
+
+        with PointCloudStreamWriter(ground_only_path) as gw:
+            gw.write_chunk(g_xyz_clean, g_int_clean, g_lbl_clean, g_rgb_clean)
+            final_ground = gw.count
+
+        if voxel_size > 0.0:
+            with PointCloudStreamWriter(output_path) as sw:
+                sw.write_chunk(ng_xyz, ng_int, ng_lbl, ng_rgb)
+                sw.write_chunk(g_xyz_clean, g_int_clean, g_lbl_clean, g_rgb_clean)
+                final_total = sw.count
+        else:
+            assert stream_writer is not None
+            if len(g_xyz_clean) > 0:
+                stream_writer.write_chunk(g_xyz_clean, g_int_clean, g_lbl_clean, g_rgb_clean)
+            final_total = stream_writer.close()
     finally:
         if stream_writer is not None:
             stream_writer.close()
-        if ground_writer is not None:
-            ground_writer.close()
+        if raw_ground_writer is not None:
+            raw_ground_writer.close()
 
     meta = {
         "output_point_cloud": str(output_path),
-        "ground_only_point_cloud": str(ground_only_path) if ground_only_path else None,
+        "ground_raw_point_cloud": str(raw_ground_path),
+        "ground_only_point_cloud": str(ground_only_path),
         "per_scan_dir": str(per_scan_dir) if per_scan_dir else None,
         "ipm_map": str(ipm_map_path),
         "ipm_meta": str(ipm_meta_path),
         "scans_used": scans_used,
         "scans_total": len(pcds),
         "total_points": int(final_total),
+        "ground_plane_raw_points": int(raw_ground_saved),
         "ground_plane_points": int(final_ground),
         "non_ground_points": int(final_total - final_ground),
+        "sor_enabled": bool(enable_sor),
+        "sor_removed_points": int(raw_ground_saved - final_ground),
+        "sor_mean_k": int(sor_mean_k),
+        "sor_std_mul": float(sor_std_mul),
         "ground_label": int(ground_label),
         "non_ground_label": 0,
+        "z_min_m": z_min,
+        "z_max_m": z_max,
         "ground_z_min_m": ground_z_min,
         "ground_z_max_m": ground_z_max,
         "road_alpha_threshold": road_alpha_threshold,
@@ -621,10 +785,10 @@ def segment_and_stitch_pointclouds(
 
     print(
         f"[Segment] Saved stitched cloud: {output_path} "
-        f"({final_total:,} total pts, {final_ground:,} ground-plane pts, "
+        f"({final_total:,} total pts, {final_ground:,} cleaned ground-plane pts, "
         f"{final_total - final_ground:,} other pts)"
     )
-    if ground_only_path is not None:
-        print(f"[Segment] Saved ground-plane-only cloud: {ground_only_path} ({final_ground:,} pts)")
+    print(f"[Segment] Saved raw ground-plane cloud: {raw_ground_path} ({raw_ground_saved:,} pts)")
+    print(f"[Segment] Saved cleaned ground-plane cloud: {ground_only_path} ({final_ground:,} pts)")
     print(f"[Segment] Metadata: {meta_out}")
     return meta

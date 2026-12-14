@@ -270,4 +270,5 @@ def build_sensor_rig_from_urdf(
         camera_heights=camera_heights,
         camera_links=resolved_cam_links,
         ground_link=resolved_ground,
+        has_lidar=(resolved_lidar is not None),
     )

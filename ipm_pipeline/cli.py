@@ -97,9 +97,12 @@ def add_ipm_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--fwd-min", type=float, default=1.8, help="Minimum forward IPM range (m).")
     ap.add_argument("--fwd-max", type=float, default=13.5, help="Maximum forward IPM range (m).")
     ap.add_argument("--lat", type=float, default=11.0, help="Lateral half-width of IPM projection (m).")
-    ap.add_argument("--prob-threshold", type=float, default=0.40, help="Road probability threshold (0-1).")
+    ap.add_argument("--prob-threshold", type=float, default=0.50, help="Road probability threshold (0-1).")
     ap.add_argument("--min-mask-frac", type=float, default=0.12, help="Skip blank/failed masks below this road ratio.")
-    ap.add_argument("--close-m", type=float, default=2.0, help="Morphological close kernel diameter (m).")
+    ap.add_argument("--close-m", type=float, default=0.25, help="Morphological close kernel diameter (m).")
+    ap.add_argument("--edge-sigma", type=float, default=0.0, help="Optional edge blur sigma (px; 0 = crisp edges).")
+    ap.add_argument("--max-gsd", type=float, default=0.25, help="Max ground meters/image-pixel cutoff (rejects grazing spikes; 0 disables).")
+    ap.add_argument("--no-lidar-height", action="store_true", help="Do not refine camera height using LiDAR ground plane.")
     ap.add_argument("--max-frames", type=int, default=None, help="Optional cap on processed mask frames per camera.")
 
 

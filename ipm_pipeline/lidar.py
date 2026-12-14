@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import math
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -36,25 +40,25 @@ def estimate_local_ground_z(pts_level: np.ndarray, fallback_z: float = -1.20) ->
     return float(np.percentile(near_g[:, 2], 15)) if len(near_g) >= 20 else fallback_z
 
 
-def fit_local_ground_plane(pts_level: np.ndarray) -> tuple[float, float, float]:
-    """Fit local ground plane z = a*x + b*y + c in leveled sensor coordinates."""
+def fit_local_ground_plane_with_status(pts_level: np.ndarray) -> tuple[float, float, float, bool]:
+    """Fit local ground plane z = a*x + b*y + c in leveled sensor coordinates, returning ok flag."""
     seed = pts_level[
         (pts_level[:, 0] > 2.0)
         & (pts_level[:, 0] < 14.0)
         & (np.abs(pts_level[:, 1]) < 3.0)
         & (pts_level[:, 2] > -2.5)
-        & (pts_level[:, 2] < -0.5)
+        & (pts_level[:, 2] < -0.05)
     ]
+    r2 = pts_level[:, 0] ** 2 + pts_level[:, 1] ** 2
     if len(seed) < 20:
-        seed = pts_level[(pts_level[:, 2] > -2.5) & (pts_level[:, 2] < 0.0)]
+        seed = pts_level[(r2 < 25.0 ** 2) & (pts_level[:, 2] > -2.5) & (pts_level[:, 2] < 0.0)]
     if len(seed) < 20:
-        return 0.0, 0.0, -1.65
+        return 0.0, 0.0, -1.65, False
 
     z0 = float(np.percentile(seed[:, 2], 25))
-    r2 = pts_level[:, 0] ** 2 + pts_level[:, 1] ** 2
     cand = pts_level[(r2 < 25.0 ** 2) & (np.abs(pts_level[:, 2] - z0) < 0.35)]
     if len(cand) < 50:
-        return 0.0, 0.0, z0
+        return 0.0, 0.0, z0, False
 
     design = np.column_stack((cand[:, 0], cand[:, 1], np.ones(len(cand), dtype=np.float64)))
     coef, _, _, _ = np.linalg.lstsq(design, cand[:, 2], rcond=None)
@@ -64,8 +68,14 @@ def fit_local_ground_plane(pts_level: np.ndarray) -> tuple[float, float, float]:
         coef, _, _, _ = np.linalg.lstsq(design[inliers], cand[inliers, 2], rcond=None)
 
     if abs(coef[0]) > 0.15 or abs(coef[1]) > 0.15:
-        return 0.0, 0.0, z0
-    return float(coef[0]), float(coef[1]), float(coef[2])
+        return 0.0, 0.0, z0, False
+    return float(coef[0]), float(coef[1]), float(coef[2]), True
+
+
+def fit_local_ground_plane(pts_level: np.ndarray) -> tuple[float, float, float]:
+    """Fit local ground plane z = a*x + b*y + c in leveled sensor coordinates."""
+    a, b, c, _ = fit_local_ground_plane_with_status(pts_level)
+    return a, b, c
 
 
 def level_points_to_enu(
@@ -108,7 +118,7 @@ class LidarGridAccumulator:
         wn: np.ndarray,
         z_rel: np.ndarray,
         intensity: np.ndarray,
-        elev_threshold_m: float = 0.22,
+        elev_threshold_m: float = 0.15,
     ) -> int:
         cols = np.rint((we - self.e_min) / self.resolution).astype(np.int64)
         rows = np.rint((self.n_max - wn) / self.resolution).astype(np.int64)
@@ -180,7 +190,7 @@ def render_lidar_topdown(
         img[ground_only, 2] = np.clip(g_u8 * 0.90, 0, 255).astype(np.uint8)
 
     if np.any(elevated):
-        z_norm = np.clip((max_z - 0.20) / 5.0, 0.0, 1.0)
+        z_norm = np.clip((max_z - 0.12) / 5.0, 0.0, 1.0)
         z_u8 = np.rint(z_norm * 255.0).astype(np.uint8)
         turbo = cv2.applyColorMap(z_u8, cv2.COLORMAP_TURBO)
         img[elevated] = turbo[elevated]
@@ -210,19 +220,19 @@ def remap_raster_to_grid(
 
 
 def create_aligned_overlay(lidar_bgr: np.ndarray, aligned_ipm_bgr: np.ndarray) -> np.ndarray:
-    """Blend the aligned green IPM road map over the top-down LiDAR map with a boundary contour."""
+    """Blend the aligned green IPM road map over the top-down LiDAR map with a crisp boundary contour."""
     out = lidar_bgr.astype(np.float32)
     alpha = np.clip(aligned_ipm_bgr[:, :, 1].astype(np.float32) / 197.0, 0.0, 1.0)
-    mask = alpha > 0.05
+    mask = alpha >= 0.5
 
     blend = 0.50 * out + 0.50 * aligned_ipm_bgr.astype(np.float32)
     road_fill = np.maximum(blend, np.array([18.0, 115.0, 48.0], dtype=np.float32))
     out[mask] = (1.0 - alpha[mask, None]) * out[mask] + alpha[mask, None] * road_fill[mask]
 
     out_u8 = np.clip(out, 0, 255).astype(np.uint8)
-    road_bin = (alpha >= 0.5).astype(np.uint8) * 255
+    road_bin = mask.astype(np.uint8) * 255
     contours, _ = cv2.findContours(road_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(out_u8, contours, -1, (110, 255, 150), 2, cv2.LINE_AA)
+    cv2.drawContours(out_u8, contours, -1, (110, 255, 150), 1, cv2.LINE_AA)
     return out_u8
 
 
@@ -270,3 +280,70 @@ def voxel_downsample_labeled(
     v_labels = np.where(is_gp, ground_label, 0).astype(np.uint32)
     v_rgb = colorize_ground_points(is_gp)
     return v_xyz, v_int, v_labels, v_rgb
+
+
+def statistical_outlier_removal(
+    xyz: np.ndarray,
+    mean_k: int = 50,
+    std_dev_mul: float = 1.0,
+) -> np.ndarray:
+    """Return boolean inlier mask via PCL-equivalent Statistical Outlier Removal (SOR)."""
+    n_pts = len(xyz)
+    if n_pts <= 2 or mean_k < 1:
+        return np.ones(n_pts, dtype=bool)
+
+    eff_k = min(int(mean_k), n_pts - 1)
+    pts = np.asarray(xyz, dtype=np.float32)
+
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+
+        tree = cKDTree(pts)
+        mean_dists = np.empty(n_pts, dtype=np.float64)
+        chunk_size = 500_000
+        for start in range(0, n_pts, chunk_size):
+            end = min(start + chunk_size, n_pts)
+            dists, _ = tree.query(pts[start:end], k=eff_k + 1, workers=-1)
+            mean_dists[start:end] = dists[:, 1:].mean(axis=1)
+
+        mu = float(mean_dists.mean())
+        sigma = float(mean_dists.std(ddof=1)) if n_pts > 1 else 0.0
+        threshold = mu + float(std_dev_mul) * sigma
+        return mean_dists <= threshold
+    except ImportError:
+        pcl_bin = shutil.which("pcl_outlier_removal")
+        if pcl_bin is None:
+            raise RuntimeError("Statistical Outlier Removal requires either scipy or pcl_outlier_removal.")
+
+        from .io.pointcloud import PointCloudStreamWriter, load_labeled_pointcloud
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in_pcd = Path(tmp) / "sor_in.pcd"
+            out_pcd = Path(tmp) / "sor_out.pcd"
+            idx_lbl = np.arange(n_pts, dtype=np.uint32)
+            zeros_f = np.zeros(n_pts, dtype=np.float32)
+            zeros_rgb = np.zeros((n_pts, 3), dtype=np.uint8)
+            with PointCloudStreamWriter(in_pcd) as w:
+                w.write_chunk(pts, zeros_f, idx_lbl, zeros_rgb)
+            res = subprocess.run(
+                [
+                    pcl_bin,
+                    str(in_pcd),
+                    str(out_pcd),
+                    "-method",
+                    "statistical",
+                    "-mean_k",
+                    str(eff_k),
+                    "-std_dev_mul",
+                    str(float(std_dev_mul)),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0 or not out_pcd.is_file():
+                raise RuntimeError(f"pcl_outlier_removal failed: {res.stderr or res.stdout}")
+            _, _, kept_idx, _ = load_labeled_pointcloud(out_pcd)
+            mask = np.zeros(n_pts, dtype=bool)
+            mask[kept_idx] = True
+            return mask

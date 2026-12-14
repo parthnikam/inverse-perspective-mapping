@@ -15,18 +15,26 @@ import cv2
 import numpy as np
 
 from ipm_pipeline import (
+    CameraConfig,
+    CameraExtrinsics,
+    CameraIntrinsics,
     FusedTrajectory,
     GPSData,
     IMUData,
+    IPMGridAccumulator,
+    Transform3D,
     URDFTree,
     build_camera_config,
     build_sensor_rig_from_urdf,
-    clean_road_map_uniform_width,
+    load_labeled_pointcloud,
     load_pcd_xyzi,
     resolve_camera_intrinsics,
+    rot_x,
+    rot_y,
     rot_z,
-    uniform_width_road_mask,
-    zhang_suen_thinning,
+    segment_and_stitch_pointclouds,
+    statistical_outlier_removal,
+    stylize_green_black,
 )
 from ipm_pipeline.io.calibration import _extract_intrinsics_from_dict, _parse_yaml_fallback
 
@@ -338,26 +346,22 @@ camera_matrix:
             self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
 
             ipm_png = out_dir / "ipm_road_map_green.png"
-            cleaned_png = out_dir / "cleaned_map.png"
             ipm_meta = out_dir / "ipm_road_map_metadata.json"
             lidar_png = out_dir / "lidar_topdown_map.png"
             overlay_png = out_dir / "lidar_ipm_overlay.png"
             lidar_meta = out_dir / "lidar_topdown_metadata.json"
-            for p in (ipm_png, cleaned_png, ipm_meta, lidar_png, overlay_png, lidar_meta, out_dir / "debug" / "ipm_green_with_track.png"):
+            for p in (ipm_png, ipm_meta, lidar_png, overlay_png, lidar_meta, out_dir / "debug" / "ipm_green_with_track.png"):
                 self.assertTrue(p.is_file(), f"Missing expected output: {p}")
 
-            self.assertEqual(cv2.imread(str(cleaned_png)).shape, cv2.imread(str(ipm_png)).shape)
-
             meta = json.loads(ipm_meta.read_text(encoding="utf-8"))
-            self.assertEqual(Path(meta["cleaned_map"]), cleaned_png)
-            self.assertGreater(meta["average_road_width_m"], 0.0)
-            self.assertGreater(meta["average_road_width_px"], 0.0)
             self.assertIn("left", meta["cameras"])
             self.assertIn("right", meta["cameras"])
             self.assertGreater(meta["cameras"]["left"]["frames_used"], 0)
             self.assertGreater(meta["cameras"]["right"]["frames_used"], 0)
 
             stitched_pcd = out_dir / "segmented_stitched_lidar.pcd"
+            raw_ground_pcd = out_dir / "ground_plane_raw.pcd"
+            cleaned_ground_pcd = out_dir / "ground_plane_cleaned.pcd"
             seg = subprocess.run(
                 [
                     sys.executable,
@@ -372,9 +376,14 @@ camera_matrix:
                 check=False,
             )
             self.assertEqual(seg.returncode, 0, msg=seg.stdout + "\n" + seg.stderr)
-            self.assertTrue(stitched_pcd.is_file())
+            for p in (stitched_pcd, raw_ground_pcd, cleaned_ground_pcd):
+                self.assertTrue(p.is_file(), f"Missing segmentation output: {p}")
             pts = load_pcd_xyzi(stitched_pcd)
             self.assertGreater(len(pts), 50)
+            seg_meta = json.loads((out_dir / "segmented_stitched_lidar_metadata.json").read_text(encoding="utf-8"))
+            self.assertTrue(seg_meta["sor_enabled"])
+            self.assertIsNone(seg_meta["z_max_m"])
+            self.assertAlmostEqual(seg_meta["ground_z_max_m"], 0.12, places=4)
 
             standalone_out = root / "standalone_out"
             b_res = subprocess.run(
@@ -393,7 +402,6 @@ camera_matrix:
             )
             self.assertEqual(b_res.returncode, 0, msg=b_res.stdout + "\n" + b_res.stderr)
             self.assertTrue((standalone_out / "ipm_road_map_green.png").is_file())
-            self.assertTrue((standalone_out / "cleaned_map.png").is_file())
 
             l_res = subprocess.run(
                 [
@@ -446,28 +454,168 @@ camera_matrix:
             self.assertTrue(np.allclose(loaded[:, 0], [1.0, 2.0, 3.0, 4.0, 5.0]))
             self.assertTrue(np.allclose(loaded[:, 3], [10.0, 20.0, 30.0, 40.0, 50.0]))
 
-    def test_clean_road_map_uniform_width(self) -> None:
-        mask = np.zeros((300, 400), dtype=np.uint8)
-        for t in np.linspace(0.0, 1.0, 250):
-            x = int(50 + 300 * t)
-            y = int(150 + 40 * math.sin(2.0 * math.pi * t))
-            r = int(15 + 10 * math.sin(3.0 * math.pi * t))
-            cv2.circle(mask, (x, y), r, 255, -1)
+    def test_bev_projection_rejects_horizon_spikes_and_preserves_width(self) -> None:
+        w, h = 1280, 720
+        fx, fy, cx, cy = 700.0, 700.0, 640.0, 360.0
+        t_bc = Transform3D.from_xyz_rpy((0.3, 0.0, 0.38), (0.0, math.radians(12.0), 0.0))
+        t_bg = Transform3D.from_xyz_rpy((-0.5, 0.0, 0.45), (0.0, 0.0, 0.0))
+        extr = CameraExtrinsics.from_transforms(t_bc, t_bg, height_above_ground=0.48, frame_convention="ros")
+        cfg = CameraConfig("left", CameraIntrinsics(w, h, fx, fy, cx, cy), extr)
 
-        uniform_mask, avg_w = uniform_width_road_mask(mask)
-        self.assertGreater(avg_w, 20.0)
-        self.assertLess(avg_w, 45.0)
-        skel_out = zhang_suen_thinning(uniform_mask)
-        dist_out = cv2.distanceTransform((uniform_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
-        widths_out = 2.0 * dist_out[skel_out > 0]
-        self.assertAlmostEqual(float(widths_out.mean()), avg_w, delta=2.0)
-        self.assertLess(float(widths_out.std()), 2.5)
+        def dist_to_centerline(we: np.ndarray, wn: np.ndarray) -> np.ndarray:
+            dy = 0.4 * np.cos(we / 10.0)
+            return np.abs(wn - 4.0 * np.sin(we / 10.0)) / np.hypot(1.0, dy)
 
-        green_bgr = np.zeros((300, 400, 3), dtype=np.uint8)
-        green_bgr[mask > 0] = (94, 197, 34)
-        cleaned_bgr, avg_w_bgr = clean_road_map_uniform_width(green_bgr, edge_sigma_px=0.0)
-        self.assertEqual(cleaned_bgr.shape, green_bgr.shape)
-        self.assertAlmostEqual(avg_w_bgr, avg_w, delta=0.5)
+        acc = IPMGridAccumulator(-5.0, 40.0, -12.0, 14.0, 0.05)
+        u_px, v_px = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
+        ray_opt = np.stack([(u_px - cx) / fx, (v_px - cy) / fy, np.ones_like(u_px)], axis=-1)
+        rng = np.random.default_rng(11)
+
+        for i in range(80):
+            e_t = i * 0.35
+            n_t = 4.0 * math.sin(e_t / 10.0)
+            yaw_t = math.atan2(0.4 * math.cos(e_t / 10.0), 1.0)
+            r_wo = rot_z(yaw_t) @ cfg.extrinsics.effective_r_base_opt()
+            ray_w = ray_opt @ r_wo.T
+            cam_e = e_t + math.cos(yaw_t) * cfg.gps_to_cam_fwd - math.sin(yaw_t) * cfg.gps_to_cam_left
+            cam_n = n_t + math.sin(yaw_t) * cfg.gps_to_cam_fwd + math.cos(yaw_t) * cfg.gps_to_cam_left
+            hit = ray_w[:, :, 2] < -1e-3
+            t_hit = np.where(hit, -cfg.height_above_ground / np.minimum(ray_w[:, :, 2], -1e-3), 0.0)
+            we_h = cam_e + t_hit * ray_w[:, :, 0]
+            wn_h = cam_n + t_hit * ray_w[:, :, 1]
+            mask = (hit & (t_hit > 0) & (t_hit < 25.0) & (dist_to_centerline(we_h, wn_h) <= 2.0)).astype(np.uint8) * 255
+            if i % 4 == 0:
+                # Inject spurious horizon spikes that old grazing projection smeared outward
+                mask[345:375, 220:260] = 255
+            acc.add_observation(
+                mask,
+                (e_t + rng.normal(0.0, 0.1), n_t + rng.normal(0.0, 0.1), yaw_t, 0.0, 0.0),
+                cfg,
+                1.5,
+                13.5,
+                11.0,
+                use_dyn_attitude=True,
+                max_gsd_m=0.25,
+            )
+
+        prob, seen, r0, c0 = acc.crop_observed(pad_px=20)
+        green = stylize_green_black(prob, seen)
+        road_bin = green[:, :, 1] >= 98
+        rows, cols = np.indices(road_bin.shape)
+        spec = acc.grid_spec_for_crop(r0, c0, 80, *road_bin.shape)
+        we_g = spec.east_min_m + cols * 0.05
+        wn_g = spec.north_max_m - rows * 0.05
+        d_all = dist_to_centerline(we_g, wn_g)
+        roi = (we_g >= 5.0) & (we_g <= 23.0)
+        gt = (d_all <= 2.0) & roi
+        pred = road_bin & roi
+        iou = float((pred & gt).sum()) / float((pred | gt).sum())
+        max_spike = float(d_all[pred].max() - 2.0)
+        self.assertGreater(iou, 0.94)
+        self.assertLess(max_spike, 0.30)
+
+    def test_sor_and_full_building_height_and_sidewalk_cutoff(self) -> None:
+        # 1) Direct SOR verification
+        rng = np.random.default_rng(42)
+        dense_ground = np.column_stack((
+            rng.uniform(0.0, 10.0, 300),
+            rng.uniform(-2.0, 2.0, 300),
+            rng.normal(0.0, 0.01, 300),
+        )).astype(np.float32)
+        outliers = np.array([[25.0, 25.0, 0.0], [-15.0, 18.0, 0.05]], dtype=np.float32)
+        inliers = statistical_outlier_removal(np.vstack((dense_ground, outliers)), mean_k=20, std_dev_mul=1.0)
+        self.assertFalse(inliers[-1])
+        self.assertFalse(inliers[-2])
+        self.assertGreater(int(inliers[:300].sum()), 250)
+
+        # 2) Full building height (z = 22.0m), sidewalk (z = 0.18m > ground_z_max=0.12), separate SOR clouds
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, left_dir, right_dir, out_dir = _write_synthetic_dataset(root)
+            urdf_path = root / "rover.urdf"
+            tree = URDFTree.from_file(urdf_path)
+            t_livox_base = tree.get_transform("base_link", "livox_frame").inverse()
+
+            # Add sidewalk points (z_rel = 0.18m inside y in [-2, 2]) and tall building points (z_rel = 22.0m)
+            # plus a far isolated ground-height outlier inside the drivable lane area
+            xs = np.linspace(2.0, 12.0, 21)
+            ys = np.linspace(-2.0, 2.0, 13)
+            gx, gy = np.meshgrid(xs, ys)
+            pts_road = np.column_stack((gx.ravel(), gy.ravel(), np.full(gx.size, -0.10)))
+            pts_sidewalk = np.column_stack((np.linspace(3.0, 8.0, 30), np.full(30, 1.5), np.full(30, 0.08)))
+            pts_building = np.column_stack((np.full(20, 6.0), np.full(20, 3.5), np.linspace(0.5, 21.9, 20)))
+            pts_outlier = np.array([[10.0, 0.0, -0.10]])
+            all_base = np.vstack((pts_road, pts_sidewalk, pts_building, pts_outlier))
+            all_livox = t_livox_base.apply(all_base)
+
+            for pcd_file in sorted((data_dir / "lidar").glob("*.pcd")):
+                header = (
+                    "# .PCD v0.7 - Point Cloud Data file format\n"
+                    "VERSION 0.7\n"
+                    "FIELDS x y z intensity\n"
+                    "SIZE 4 4 4 4\n"
+                    "TYPE F F F F\n"
+                    "COUNT 1 1 1 1\n"
+                    f"WIDTH {len(all_livox)}\n"
+                    "HEIGHT 1\n"
+                    "VIEWPOINT 0 0 0 1 0 0 0\n"
+                    f"POINTS {len(all_livox)}\n"
+                    "DATA ascii\n"
+                )
+                lines = [f"{r[0]:.3f} {r[1]:.3f} {r[2]:.3f} 40.0" for r in all_livox]
+                pcd_file.write_text(header + "\n".join(lines) + "\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "build_campus_ipm_map.py"),
+                    "--data-dir", str(data_dir),
+                    "--left-masks", str(left_dir),
+                    "--right-masks", str(right_dir),
+                    "--urdf", str(urdf_path),
+                    "--stereo-baseline", "0.12",
+                    "--output-dir", str(out_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+
+            rig = build_sensor_rig_from_urdf(urdf_path, camera_names=(), require_lidar=True)
+            from ipm_pipeline import load_fused_trajectory
+
+            traj = load_fused_trajectory(data_dir, rig=rig)
+            stitched = out_dir / "stream_stitched.pcd"
+            raw_gp = out_dir / "stream_raw_gp.pcd"
+            clean_gp = out_dir / "stream_clean_gp.pcd"
+            meta = segment_and_stitch_pointclouds(
+                lidar_dir=data_dir / "lidar",
+                rig=rig,
+                traj=traj,
+                ipm_map_path=out_dir / "ipm_road_map_green.png",
+                ipm_meta_path=out_dir / "ipm_road_map_metadata.json",
+                output_path=stitched,
+                ground_only_path=clean_gp,
+                raw_ground_path=raw_gp,
+                ground_z_max=0.12,
+                z_max=None,
+                voxel_size=0.0,
+                sor_mean_k=20,
+                sor_std_mul=1.0,
+            )
+            self.assertGreaterEqual(meta["sor_removed_points"], 0)
+            s_xyz, _, s_lbl, _ = load_labeled_pointcloud(stitched)
+            g_xyz, _, g_lbl, _ = load_labeled_pointcloud(clean_gp)
+            self.assertTrue(raw_gp.is_file())
+            self.assertTrue(clean_gp.is_file())
+            # Full building height (~22.0m relative to ground z=-0.10) is preserved
+            self.assertGreater(float(s_xyz[:, 2].max()), 20.0)
+            # Sidewalk (z_rel = 0.18m > 0.12m) is NOT labeled as ground plane
+            gp_pts = s_xyz[s_lbl == 1]
+            self.assertLessEqual(float(gp_pts[:, 2].max()), 0.1201)
+            self.assertEqual(len(gp_pts), len(g_xyz))
+            self.assertTrue(np.all(g_lbl == 1))
 
 
 if __name__ == "__main__":

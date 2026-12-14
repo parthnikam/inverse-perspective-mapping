@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -45,68 +46,212 @@ def _build_pcd_struct_dtype(
     return np.dtype(descr, align=False)
 
 
-def load_pcd_xyzi(path: Path) -> np.ndarray:
-    """Read binary or ASCII .pcd file (including mixed field types) and return Nx4 float32 (x, y, z, intensity)."""
+def _lzf_decompress(data: bytes, expected_size: int) -> bytes:
+    """Decompress PCL binary_compressed LZF payload."""
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i < n:
+        ctrl = data[i]
+        i += 1
+        if ctrl < 32:
+            run = ctrl + 1
+            out.extend(data[i : i + run])
+            i += run
+        else:
+            length = ctrl >> 5
+            ref = len(out) - ((ctrl & 0x1F) << 8) - 1
+            if length == 7:
+                length += data[i]
+                i += 1
+            ref -= data[i]
+            i += 1
+            length += 2
+            for _ in range(length):
+                out.append(out[ref])
+                ref += 1
+    if expected_size > 0 and len(out) != expected_size:
+        raise RuntimeError(f"LZF decompression length mismatch: got {len(out)}, expected {expected_size}")
+    return bytes(out)
+
+
+def _read_pcd_header(f) -> tuple[list[str], list[int], list[str], list[int], int, str]:
     fields: list[str] = []
     sizes: list[int] = []
     types: list[str] = []
     counts: list[int] = []
     n_points = 0
     data_mode = "ascii"
+    while True:
+        raw_line = f.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("ascii", errors="ignore").strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("FIELDS"):
+            fields = line.split()[1:]
+        elif line.startswith("SIZE"):
+            sizes = [int(v) for v in line.split()[1:]]
+        elif line.startswith("TYPE"):
+            types = line.split()[1:]
+        elif line.startswith("COUNT"):
+            counts = [int(v) for v in line.split()[1:]]
+        elif line.startswith("POINTS"):
+            n_points = int(line.split()[1])
+        elif line.startswith("DATA"):
+            data_mode = line.split()[1].lower()
+            break
+    return fields, sizes, types, counts, n_points, data_mode
 
+
+def _decode_pcd_payload(
+    f,
+    fields: list[str],
+    sizes: list[int],
+    types: list[str],
+    counts: list[int],
+    n_points: int,
+    data_mode: str,
+    path: Path,
+) -> dict[str, np.ndarray]:
+    """Decode binary, binary_compressed, or ascii PCD body into per-field NumPy arrays."""
+    eff_sizes = sizes if len(sizes) == len(fields) else [4] * len(fields)
+    eff_types = types if len(types) == len(fields) else ["F"] * len(fields)
+    eff_counts = counts if len(counts) == len(fields) else [1] * len(fields)
+
+    if data_mode == "binary":
+        struct_dt = _build_pcd_struct_dtype(fields, eff_sizes, eff_types, eff_counts)
+        raw = f.read(n_points * struct_dt.itemsize)
+        actual_pts = min(n_points, len(raw) // struct_dt.itemsize)
+        if actual_pts == 0:
+            return {}
+        arr = np.frombuffer(raw[: actual_pts * struct_dt.itemsize], dtype=struct_dt)
+        return {name: arr[name] for name in fields}
+
+    if data_mode == "binary_compressed":
+        hdr = f.read(8)
+        if len(hdr) < 8:
+            return {}
+        comp_sz, uncomp_sz = struct.unpack("<II", hdr)
+        raw = _lzf_decompress(f.read(comp_sz), uncomp_sz)
+        cols: dict[str, np.ndarray] = {}
+        offset = 0
+        for name, sz, tp, cnt in zip(fields, eff_sizes, eff_types, eff_counts):
+            np_t = _PCD_TYPE_MAP.get((tp.upper(), int(sz)))
+            if np_t is None:
+                raise ValueError(f"Unsupported PCD field '{name}' with TYPE={tp!r}, SIZE={sz}")
+            n_vals = n_points * int(cnt)
+            arr_col = np.frombuffer(raw, dtype=np_t, count=n_vals, offset=offset)
+            cols[name] = arr_col.reshape(n_points, int(cnt)) if int(cnt) > 1 else arr_col
+            offset += n_vals * int(sz)
+        return cols
+
+    if data_mode == "ascii":
+        n_cols = sum(eff_counts)
+        arr = np.loadtxt(f, dtype=np.float32).reshape(-1, n_cols)
+        cols = {}
+        col_i = 0
+        for name, cnt in zip(fields, eff_counts):
+            c = int(cnt)
+            cols[name] = arr[:, col_i] if c == 1 else arr[:, col_i : col_i + c]
+            col_i += c
+        return cols
+
+    raise NotImplementedError(f"Unsupported PCD DATA mode '{data_mode}' in {path}")
+
+
+def load_pcd_xyzi(path: Path) -> np.ndarray:
+    """Read binary, binary_compressed, or ASCII .pcd file and return Nx4 float32 (x, y, z, intensity)."""
     with path.open("rb") as f:
-        while True:
-            line = f.readline().decode("ascii", errors="ignore").strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("FIELDS"):
-                fields = line.split()[1:]
-            elif line.startswith("SIZE"):
-                sizes = [int(v) for v in line.split()[1:]]
-            elif line.startswith("TYPE"):
-                types = line.split()[1:]
-            elif line.startswith("COUNT"):
-                counts = [int(v) for v in line.split()[1:]]
-            elif line.startswith("POINTS"):
-                n_points = int(line.split()[1])
-            elif line.startswith("DATA"):
-                data_mode = line.split()[1].lower()
-                break
-
+        fields, sizes, types, counts, n_points, data_mode = _read_pcd_header(f)
         if n_points == 0:
             return np.empty((0, 4), dtype=np.float32)
+        cols = _decode_pcd_payload(f, fields, sizes, types, counts, n_points, data_mode, path)
 
-        if data_mode == "binary":
-            struct_dt = _build_pcd_struct_dtype(fields, sizes, types, counts)
-            raw = f.read(n_points * struct_dt.itemsize)
-            actual_pts = min(n_points, len(raw) // struct_dt.itemsize)
-            if actual_pts == 0:
-                return np.empty((0, 4), dtype=np.float32)
-            arr = np.frombuffer(raw[: actual_pts * struct_dt.itemsize], dtype=struct_dt)
-            x = arr["x"].astype(np.float32, copy=False) if "x" in fields else arr[fields[0]].astype(np.float32)
-            y = arr["y"].astype(np.float32, copy=False) if "y" in fields else arr[fields[1]].astype(np.float32)
-            z = arr["z"].astype(np.float32, copy=False) if "z" in fields else arr[fields[2]].astype(np.float32)
-            inten = (
-                arr["intensity"].astype(np.float32, copy=False)
-                if "intensity" in fields
-                else np.ones(actual_pts, dtype=np.float32)
-            )
-            out = np.column_stack((x, y, z, inten)).astype(np.float32, copy=False)
-        elif data_mode == "ascii":
-            n_cols = sum(counts) if counts else len(fields)
-            arr = np.loadtxt(f, dtype=np.float32).reshape(-1, n_cols)
-            ix = fields.index("x") if "x" in fields else 0
-            iy = fields.index("y") if "y" in fields else 1
-            iz = fields.index("z") if "z" in fields else 2
-            if "intensity" in fields:
-                ii = fields.index("intensity")
-                out = arr[:, [ix, iy, iz, ii]].astype(np.float32, copy=False)
-            else:
-                out = np.column_stack((arr[:, [ix, iy, iz]], np.ones(len(arr), dtype=np.float32)))
-        else:
-            raise NotImplementedError(f"Unsupported PCD DATA mode '{data_mode}' in {path}")
+    if not cols:
+        return np.empty((0, 4), dtype=np.float32)
 
+    x = cols["x"].astype(np.float32, copy=False) if "x" in cols else cols[fields[0]].astype(np.float32)
+    y = cols["y"].astype(np.float32, copy=False) if "y" in cols else cols[fields[1]].astype(np.float32)
+    z = cols["z"].astype(np.float32, copy=False) if "z" in cols else cols[fields[2]].astype(np.float32)
+    inten = (
+        cols["intensity"].astype(np.float32, copy=False)
+        if "intensity" in cols
+        else np.ones(len(x), dtype=np.float32)
+    )
+    out = np.column_stack((x, y, z, inten)).astype(np.float32, copy=False)
     return out[np.isfinite(out).all(axis=1)]
+
+
+def _unpack_rgb_float32(rgb_f32: np.ndarray) -> np.ndarray:
+    """Unpack PCL float32 (0x00RRGGBB bits) into Nx3 uint8 RGB."""
+    rgb_u32 = np.frombuffer(np.ascontiguousarray(rgb_f32, dtype="<f4").tobytes(), dtype="<u4")
+    return np.column_stack(
+        (
+            ((rgb_u32 >> 16) & 0xFF).astype(np.uint8),
+            ((rgb_u32 >> 8) & 0xFF).astype(np.uint8),
+            (rgb_u32 & 0xFF).astype(np.uint8),
+        )
+    )
+
+
+def load_labeled_pointcloud(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Load (xyz, intensity, label, rgb) from a labeled .pcd or binary .ply file."""
+    ext = path.suffix.lower()
+    if ext == ".pcd":
+        with path.open("rb") as f:
+            fields, sizes, types, counts, n_points, data_mode = _read_pcd_header(f)
+            if n_points == 0:
+                return (
+                    np.empty((0, 3), dtype=np.float32),
+                    np.empty((0,), dtype=np.float32),
+                    np.empty((0,), dtype=np.uint32),
+                    np.empty((0, 3), dtype=np.uint8),
+                )
+            cols = _decode_pcd_payload(f, fields, sizes, types, counts, n_points, data_mode, path)
+        if not cols:
+            return (
+                np.empty((0, 3), dtype=np.float32),
+                np.empty((0,), dtype=np.float32),
+                np.empty((0,), dtype=np.uint32),
+                np.empty((0, 3), dtype=np.uint8),
+            )
+        xyz = np.column_stack(
+            (cols["x"].astype(np.float32), cols["y"].astype(np.float32), cols["z"].astype(np.float32))
+        )
+        inten = cols["intensity"].astype(np.float32) if "intensity" in cols else np.ones(len(xyz), dtype=np.float32)
+        labels = cols["label"].astype(np.uint32) if "label" in cols else np.zeros(len(xyz), dtype=np.uint32)
+        rgb = _unpack_rgb_float32(cols["rgb"]) if "rgb" in cols else np.full((len(xyz), 3), 255, dtype=np.uint8)
+        return xyz, inten, labels, rgb
+
+    if ext == ".ply":
+        n_verts = 0
+        with path.open("rb") as f:
+            while True:
+                line = f.readline().decode("ascii", errors="ignore").strip()
+                if line.startswith("element vertex"):
+                    n_verts = int(line.split()[2])
+                elif line == "end_header":
+                    break
+            if n_verts == 0:
+                return (
+                    np.empty((0, 3), dtype=np.float32),
+                    np.empty((0,), dtype=np.float32),
+                    np.empty((0,), dtype=np.uint32),
+                    np.empty((0, 3), dtype=np.uint8),
+                )
+            arr = np.frombuffer(
+                f.read(n_verts * PointCloudStreamWriter._PLY_DTYPE.itemsize),
+                dtype=PointCloudStreamWriter._PLY_DTYPE,
+            )
+        xyz = np.column_stack((arr["x"], arr["y"], arr["z"])).astype(np.float32, copy=False)
+        inten = arr["intensity"].astype(np.float32, copy=False)
+        labels = arr["label"].astype(np.uint32, copy=False)
+        rgb = np.column_stack((arr["red"], arr["green"], arr["blue"])).astype(np.uint8, copy=False)
+        return xyz, inten, labels, rgb
+
+    raise ValueError(f"Unsupported point cloud extension '{ext}'; use .pcd or .ply.")
 
 
 def _pack_rgb_float32(rgb: np.ndarray) -> np.ndarray:

@@ -35,7 +35,13 @@ def main() -> None:
         "--ground-only-output",
         type=Path,
         default=None,
-        help="Optional output path (.pcd or .ply) containing only labeled ground-plane points.",
+        help="Output path (.pcd or .ply) for SOR-cleaned ground-plane points (defaults to <output-dir>/ground_plane_cleaned.pcd).",
+    )
+    ap.add_argument(
+        "--raw-ground-output",
+        type=Path,
+        default=None,
+        help="Output path (.pcd or .ply) for raw ground-plane points before SOR (defaults to <output-dir>/ground_plane_raw.pcd).",
     )
     ap.add_argument(
         "--save-per-scan-dir",
@@ -46,7 +52,7 @@ def main() -> None:
     ap.add_argument("--ipm-map", type=Path, default=None, help="Path to green IPM road map PNG.")
     ap.add_argument("--ipm-meta", type=Path, default=None, help="Path to IPM metadata JSON.")
     ap.add_argument("--z-min", type=float, default=-0.5, help="Minimum height relative to local ground (m).")
-    ap.add_argument("--z-max", type=float, default=8.0, help="Maximum height relative to local ground (m).")
+    ap.add_argument("--z-max", type=float, default=None, help="Optional maximum height relative to local ground (m; default keeps full scan height).")
     ap.add_argument(
         "--ground-z-min",
         type=float,
@@ -55,10 +61,25 @@ def main() -> None:
     )
     ap.add_argument(
         "--ground-z-max",
+        "--max-ground-height",
+        dest="ground_z_max",
         type=float,
-        default=0.30,
-        help="Maximum height relative to local ground to count as ground plane (m).",
+        default=0.12,
+        help="Maximum height relative to local ground to count as ground plane (m; filters sidewalks/buildings).",
     )
+    ap.add_argument(
+        "--sor-mean-k",
+        type=int,
+        default=50,
+        help="Number of nearest neighbors for Statistical Outlier Removal on ground plane points.",
+    )
+    ap.add_argument(
+        "--sor-std-mul",
+        type=float,
+        default=1.0,
+        help="Standard deviation multiplier threshold for Statistical Outlier Removal.",
+    )
+    ap.add_argument("--no-sor", action="store_true", help="Disable Statistical Outlier Removal on ground plane points.")
     ap.add_argument(
         "--road-alpha-threshold",
         type=float,
@@ -107,6 +128,7 @@ def main() -> None:
         ipm_meta_path=ipm_meta,
         output_path=output_path,
         ground_only_path=args.ground_only_output.expanduser().resolve() if args.ground_only_output else None,
+        raw_ground_path=args.raw_ground_output.expanduser().resolve() if args.raw_ground_output else None,
         per_scan_dir=args.save_per_scan_dir.expanduser().resolve() if args.save_per_scan_dir else None,
         min_range=args.min_range,
         max_range=args.max_range,
@@ -120,6 +142,9 @@ def main() -> None:
         max_scans=args.max_scans,
         use_dyn_attitude=not args.no_dyn_attitude,
         voxel_size=args.voxel_size,
+        enable_sor=not args.no_sor,
+        sor_mean_k=args.sor_mean_k,
+        sor_std_mul=args.sor_std_mul,
     )
 
 

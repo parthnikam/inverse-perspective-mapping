@@ -6,7 +6,12 @@ import argparse
 import math
 from pathlib import Path
 
-from ipm_pipeline import build_ipm_road_map, build_lidar_and_overlay, load_fused_trajectory
+from ipm_pipeline import (
+    build_ipm_road_map,
+    build_lidar_and_overlay,
+    calibrate_camera_heights_from_lidar,
+    load_fused_trajectory,
+)
 from ipm_pipeline.cli import (
     add_common_io_args,
     add_ipm_args,
@@ -25,7 +30,6 @@ def main() -> None:
     add_ipm_args(ap)
     add_lidar_args(ap)
     ap.add_argument("--output-name", default="ipm_road_map_green.png", help="Filename for the green IPM road map.")
-    ap.add_argument("--cleaned-name", default="cleaned_map.png", help="Filename for the uniform-width cleaned road map.")
     ap.add_argument("--debug-dir", type=Path, default=None, help="Optional directory for IPM probability/track debug PNGs.")
     ap.add_argument("--no-dyn-attitude", action="store_true", help="Disable IMU roll/pitch compensation.")
     ap.add_argument("--skip-lidar", action="store_true", help="Only build the green IPM road map.")
@@ -38,6 +42,11 @@ def main() -> None:
     rig = resolve_rig_from_args(args, tuple(mask_dirs.keys()), require_lidar=not args.skip_lidar)
     cameras = resolve_camera_inputs_from_args(args, rig, mask_dirs)
     traj = load_fused_trajectory(data_dir, rig=rig)
+    lidar_dir = args.lidar_dir.expanduser().resolve() if args.lidar_dir else (data_dir / "lidar")
+    if args.cam_height is None and args.base_height is None and not args.no_lidar_height:
+        cameras = calibrate_camera_heights_from_lidar(
+            cameras, rig, traj, lidar_dir, use_dyn_attitude=not args.no_dyn_attitude
+        )
 
     print(
         f"[Fusion] {len(traj.t_gps)} GPS, {len(traj.t_imu)} IMU | "
@@ -58,7 +67,6 @@ def main() -> None:
         traj=traj,
         output_dir=out_dir,
         output_name=args.output_name,
-        cleaned_name=args.cleaned_name,
         resolution=args.resolution,
         fwd_min=args.fwd_min,
         fwd_max=args.fwd_max,
@@ -66,13 +74,14 @@ def main() -> None:
         prob_threshold=args.prob_threshold,
         min_mask_frac=args.min_mask_frac,
         close_m=args.close_m,
+        edge_sigma_px=args.edge_sigma,
+        max_gsd_m=args.max_gsd,
         use_dyn_attitude=not args.no_dyn_attitude,
         max_frames=args.max_frames,
         debug_dir=args.debug_dir.expanduser().resolve() if args.debug_dir else None,
     )
 
     if not args.skip_lidar:
-        lidar_dir = (args.lidar_dir.expanduser().resolve() if args.lidar_dir else (data_dir / "lidar"))
         build_lidar_and_overlay(
             lidar_dir=lidar_dir,
             rig=rig,

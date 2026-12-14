@@ -12,7 +12,7 @@ from .datasets import (
     write_image,
     write_json,
 )
-from .pointcloud import PointCloudStreamWriter, load_pcd_xyzi
+from .pointcloud import PointCloudStreamWriter, load_labeled_pointcloud, load_pcd_xyzi
 from .tf import build_sensor_rig_from_tf, load_tf_static, load_velodyne_transform
 from .urdf import URDFTree, build_sensor_rig_from_urdf, infer_cam_convention_from_link
 
@@ -28,6 +28,7 @@ __all__ = [
     "list_mask_files",
     "load_gps_csv",
     "load_imu_csv",
+    "load_labeled_pointcloud",
     "load_pcd_xyzi",
     "load_tf_static",
     "load_velodyne_transform",

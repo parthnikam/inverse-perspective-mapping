@@ -11,6 +11,78 @@ from .geometry import rot_x, rot_y, rot_z
 from .types import CameraConfig, GeoGridSpec
 
 
+def _compute_ipm_uv_and_weights(
+    dx_w: np.ndarray,
+    dy_w: np.ndarray,
+    yaw: float,
+    roll: float,
+    pitch: float,
+    cfg: CameraConfig,
+    *,
+    min_horizon_offset_px: float = 12.0,
+    max_gsd_m: float = 0.25,
+    f_loc: np.ndarray | None = None,
+    l_loc: np.ndarray | None = None,
+    fwd_min: float = 0.0,
+    fwd_max: float = 0.0,
+    lat_half: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Project ground offsets (dx_w, dy_w) to image (u, v) and compute GSD-tapered weights."""
+    h = max(float(cfg.height_above_ground), 1e-3)
+    r_world_opt = rot_z(yaw) @ rot_y(pitch) @ rot_x(roll) @ cfg.extrinsics.effective_r_base_opt()
+    r_opt_world = r_world_opt.T
+
+    dz_w = -h
+    x_opt = r_opt_world[0, 0] * dx_w + r_opt_world[0, 1] * dy_w + r_opt_world[0, 2] * dz_w
+    y_opt = r_opt_world[1, 0] * dx_w + r_opt_world[1, 1] * dy_w + r_opt_world[1, 2] * dz_w
+    z_opt = r_opt_world[2, 0] * dx_w + r_opt_world[2, 1] * dy_w + r_opt_world[2, 2] * dz_w
+
+    valid = z_opt > 0.5
+    z_safe = np.where(valid, z_opt, 1.0)
+    rx = x_opt / z_safe
+    ry = y_opt / z_safe
+    u = cfg.fx * rx + cfg.cx
+    v = cfg.fy * ry + cfg.cy
+
+    min_slope = abs(float(r_world_opt[2, 1])) * (min_horizon_offset_px / cfg.fy)
+    valid &= (h / z_safe) >= min_slope
+
+    border_px = min(4.0, 0.05 * min(float(cfg.width), float(cfg.height)))
+    u_max = float(cfg.width) - 1.0 - border_px
+    v_max = float(cfg.height) - 1.0 - border_px
+    valid &= (u >= border_px) & (u <= u_max) & (v >= border_px) & (v <= v_max)
+
+    # Exact ray-plane Jacobian (meters on ground per image pixel)
+    n_opt = r_opt_world[:, 2]
+    c_v = (z_safe * z_safe * float(n_opt[1])) / (h * cfg.fy)
+    gsd_v = np.sqrt((c_v * rx) ** 2 + (c_v * ry + z_safe / cfg.fy) ** 2 + c_v ** 2)
+    c_u = (z_safe * z_safe * float(n_opt[0])) / (h * cfg.fx)
+    gsd_u = np.sqrt((c_u * rx + z_safe / cfg.fx) ** 2 + (c_u * ry) ** 2 + c_u ** 2)
+    gsd = np.maximum(gsd_u, gsd_v)
+
+    if max_gsd_m > 0.0:
+        valid &= gsd <= max_gsd_m
+        taper_gsd = np.clip((max_gsd_m - gsd) / max(0.30 * max_gsd_m, 1e-4), 0.0, 1.0)
+    else:
+        taper_gsd = 1.0
+
+    taper_px = max(min(16.0, 0.1 * min(float(cfg.width), float(cfg.height))), 1.0)
+    edge_dist = np.minimum(np.minimum(u - border_px, u_max - u), np.minimum(v - border_px, v_max - v))
+    taper_img = np.clip(edge_dist / taper_px, 0.0, 1.0)
+
+    taper = taper_img * taper_gsd
+    if f_loc is not None and fwd_max > fwd_min:
+        taper_fwd = np.clip((f_loc - fwd_min) / 0.5, 0.0, 1.0) * np.clip((fwd_max - f_loc) / 0.5, 0.0, 1.0)
+        taper = taper * taper_fwd
+    if l_loc is not None and lat_half > 0.0:
+        taper_lat = np.clip((lat_half - np.abs(l_loc)) / 0.5, 0.0, 1.0)
+        taper = taper * taper_lat
+
+    w_gsd = 1.0 / (1.0 + (gsd / 0.08) ** 2)
+    weights = np.where(valid, w_gsd * taper, 0.0)
+    return u.astype(np.float32), v.astype(np.float32), weights.astype(np.float32), valid
+
+
 def project_frame_ipm(
     cam_e: float,
     cam_n: float,
@@ -23,6 +95,7 @@ def project_frame_ipm(
     fwd_max: float,
     lat_half: float,
     min_horizon_offset_px: float = 12.0,
+    max_gsd_m: float = 0.25,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute local BEV sample coordinates and image (u, v) mapping via ray-ground IPM.
 
@@ -41,28 +114,22 @@ def project_frame_ipm(
     world_e = cam_e + cy_c * f_grid - sy_c * l_grid
     world_n = cam_n + sy_c * f_grid + cy_c * l_grid
 
-    r_world_opt = rot_z(yaw) @ rot_y(pitch) @ rot_x(roll) @ cfg.extrinsics.effective_r_base_opt()
-    dx_w = world_e - cam_e
-    dy_w = world_n - cam_n
-    dz_w = np.full_like(dx_w, -cfg.height_above_ground)
-
-    r_opt_world = r_world_opt.T
-    x_opt = r_opt_world[0, 0] * dx_w + r_opt_world[0, 1] * dy_w + r_opt_world[0, 2] * dz_w
-    y_opt = r_opt_world[1, 0] * dx_w + r_opt_world[1, 1] * dy_w + r_opt_world[1, 2] * dz_w
-    z_opt = r_opt_world[2, 0] * dx_w + r_opt_world[2, 1] * dy_w + r_opt_world[2, 2] * dz_w
-
-    valid = z_opt > 0.5
-    z_safe = np.where(valid, z_opt, 1.0)
-    u = cfg.fx * (x_opt / z_safe) + cfg.cx
-    v = cfg.fy * (y_opt / z_safe) + cfg.cy
-
-    # Keep rays at least `min_horizon_offset_px` below the true world horizon
-    # (reduces to `v >= cy + min_horizon_offset_px` when camera pitch/roll are zero).
-    min_slope = abs(float(r_world_opt[2, 1])) * (min_horizon_offset_px / cfg.fy)
-    valid &= (cfg.height_above_ground / z_safe) >= min_slope
-    valid &= (u >= 0.0) & (u <= cfg.width - 1.0) & (v >= 0.0) & (v <= cfg.height - 1.0)
-    weights = 1.0 / (1.0 + (f_grid / 5.5) ** 3)
-    return u.astype(np.float32), v.astype(np.float32), world_e, world_n, weights.astype(np.float32), valid
+    u, v, weights, valid = _compute_ipm_uv_and_weights(
+        world_e - cam_e,
+        world_n - cam_n,
+        yaw,
+        roll,
+        pitch,
+        cfg,
+        min_horizon_offset_px=min_horizon_offset_px,
+        max_gsd_m=max_gsd_m,
+        f_loc=f_grid,
+        l_loc=l_grid,
+        fwd_min=fwd_min,
+        fwd_max=fwd_max,
+        lat_half=lat_half,
+    )
+    return u, v, world_e, world_n, weights, valid
 
 
 def camera_enu_position(
@@ -79,7 +146,7 @@ def camera_enu_position(
 
 
 class IPMGridAccumulator:
-    """Accumulates distance-weighted road probabilities from any number of cameras in ENU."""
+    """Accumulates GSD-weighted road probabilities from any number of cameras directly in ENU."""
 
     def __init__(
         self,
@@ -106,30 +173,69 @@ class IPMGridAccumulator:
         fwd_max: float,
         lat_half: float,
         use_dyn_attitude: bool = True,
+        max_gsd_m: float = 0.25,
     ) -> tuple[int, int]:
-        """Project one binary/grayscale mask into the ENU accumulator and return camera (row, col)."""
+        """Project one binary/grayscale mask directly onto ENU grid cells and return camera (row, col)."""
         gps_e, gps_n, yaw, dyn_roll, dyn_pitch = pose
         if not use_dyn_attitude:
             dyn_roll, dyn_pitch = 0.0, 0.0
 
         cam_e, cam_n = camera_enu_position(gps_e, gps_n, yaw, cfg)
-        u, v, we, wn, weights, valid = project_frame_ipm(
-            cam_e, cam_n, yaw, dyn_roll, dyn_pitch, cfg, self.resolution, fwd_min, fwd_max, lat_half
-        )
-        sampled = cv2.remap(mask_u8, u, v, cv2.INTER_NEAREST, borderValue=0) >= 127
-
-        cols = np.rint((we - self.e_min) / self.resolution).astype(np.int64)
-        rows = np.rint((self.n_max - wn) / self.resolution).astype(np.int64)
-        inside = valid & (rows >= 0) & (rows < self.n_rows) & (cols >= 0) & (cols < self.n_cols)
-
-        if np.any(inside):
-            flat_idx = (rows[inside] * self.n_cols + cols[inside]).astype(np.int64)
-            w_inside = weights[inside]
-            np.add.at(self.seen.reshape(-1), flat_idx, w_inside)
-            np.add.at(self.hits.reshape(-1), flat_idx, sampled[inside].astype(np.float32) * w_inside)
-
         cam_r = int(round((self.n_max - cam_n) / self.resolution))
         cam_c = int(round((cam_e - self.e_min) / self.resolution))
+
+        cam_world_yaw = yaw + cfg.extrinsics.horizontal_yaw_in_base()
+        cy_c, sy_c = math.cos(cam_world_yaw), math.sin(cam_world_yaw)
+        corners_f = np.array([fwd_min, fwd_min, fwd_max, fwd_max], dtype=np.float64)
+        corners_l = np.array([-lat_half, lat_half, -lat_half, lat_half], dtype=np.float64)
+        ce = cam_e + cy_c * corners_f - sy_c * corners_l
+        cn = cam_n + sy_c * corners_f + cy_c * corners_l
+
+        c0 = max(0, int(math.floor((float(ce.min()) - self.e_min) / self.resolution)))
+        c1 = min(self.n_cols, int(math.ceil((float(ce.max()) - self.e_min) / self.resolution)) + 1)
+        r0 = max(0, int(math.floor((self.n_max - float(cn.max())) / self.resolution)))
+        r1 = min(self.n_rows, int(math.ceil((self.n_max - float(cn.min())) / self.resolution)) + 1)
+        if r1 <= r0 or c1 <= c0:
+            return cam_r, cam_c
+
+        cols_idx = np.arange(c0, c1, dtype=np.float64)
+        rows_idx = np.arange(r0, r1, dtype=np.float64)
+        dx_w = (self.e_min + cols_idx[None, :] * self.resolution) - cam_e
+        dy_w = (self.n_max - rows_idx[:, None] * self.resolution) - cam_n
+        f_loc = cy_c * dx_w + sy_c * dy_w
+        l_loc = -sy_c * dx_w + cy_c * dy_w
+        in_box = (f_loc >= fwd_min) & (f_loc <= fwd_max) & (np.abs(l_loc) <= lat_half)
+
+        u, v, weights, valid = _compute_ipm_uv_and_weights(
+            dx_w,
+            dy_w,
+            yaw,
+            dyn_roll,
+            dyn_pitch,
+            cfg,
+            max_gsd_m=max_gsd_m,
+            f_loc=f_loc,
+            l_loc=l_loc,
+            fwd_min=fwd_min,
+            fwd_max=fwd_max,
+            lat_half=lat_half,
+        )
+        valid &= in_box
+        weights = np.where(valid, weights, np.float32(0.0))
+        if not np.any(valid):
+            return cam_r, cam_c
+
+        mask_f = mask_u8.astype(np.float32) / np.float32(255.0)
+        sampled = cv2.remap(
+            mask_f,
+            u,
+            v,
+            cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0.0,
+        )
+        self.seen[r0:r1, c0:c1] += weights
+        self.hits[r0:r1, c0:c1] += sampled * weights
         return cam_r, cam_c
 
     def crop_observed(self, pad_px: int = 20) -> tuple[np.ndarray, np.ndarray, int, int]:
@@ -157,15 +263,22 @@ class IPMGridAccumulator:
 def stylize_green_black(
     prob: np.ndarray,
     seen: np.ndarray,
-    prob_threshold: float = 0.40,
-    close_m: float = 2.0,
-    edge_sigma_px: float = 4.0,
+    prob_threshold: float = 0.50,
+    close_m: float = 0.25,
+    edge_sigma_px: float = 0.0,
     padding_px: int = 80,
     resolution_m: float = 0.05,
     green_rgb: tuple[int, int, int] = (34, 197, 94),
+    min_seen_weight: float | None = None,
 ) -> np.ndarray:
-    """Render a crisp video-game-style green road on a solid black background."""
-    road = ((prob >= prob_threshold) & (seen > 0.0)).astype(np.uint8) * 255
+    """Render a crisp green road map on a solid black background without cosmetic boundary bloat."""
+    if min_seen_weight is None:
+        pos_seen = seen[seen > 0.0]
+        eff_min_seen = min(0.5, 0.08 * float(np.median(pos_seen))) if len(pos_seen) > 0 else 0.0
+    else:
+        eff_min_seen = float(min_seen_weight)
+
+    road = ((prob >= prob_threshold) & (seen > max(eff_min_seen, 0.0))).astype(np.uint8) * 255
 
     nlab, labels, stats, _ = cv2.connectedComponentsWithStats((road > 0).astype(np.uint8), connectivity=8)
     cleaned = np.zeros_like(road)
@@ -179,7 +292,7 @@ def stylize_green_black(
             cleaned, padding_px, padding_px, padding_px, padding_px, cv2.BORDER_CONSTANT, value=0
         )
 
-    close_k = int(round(close_m / resolution_m)) | 1
+    close_k = int(round(close_m / resolution_m)) | 1 if close_m > 0.0 else 0
     if close_k >= 3:
         cleaned = cv2.morphologyEx(
             cleaned, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k))
@@ -190,104 +303,13 @@ def stylize_green_black(
         cleaned, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_k, open_k))
     )
 
-    return _render_green_black(cleaned, edge_sigma_px=edge_sigma_px, green_rgb=green_rgb)
-
-
-def _render_green_black(
-    cleaned_u8: np.ndarray,
-    edge_sigma_px: float = 4.0,
-    green_rgb: tuple[int, int, int] = (34, 197, 94),
-) -> np.ndarray:
-    """Apply optional edge anti-aliasing and render a binary mask as green-on-black BGR."""
     if edge_sigma_px > 0:
-        alpha = cv2.GaussianBlur(cleaned_u8, (0, 0), edge_sigma_px, borderType=cv2.BORDER_REPLICATE)
+        alpha = cv2.GaussianBlur(cleaned, (0, 0), edge_sigma_px, borderType=cv2.BORDER_REPLICATE)
         alpha_f = np.clip((alpha.astype(np.float32) - 95.0) / (165.0 - 95.0), 0.0, 1.0)
     else:
-        alpha_f = (cleaned_u8 > 127).astype(np.float32)
+        alpha_f = (cleaned > 127).astype(np.float32)
 
-    out_bgr = np.zeros((cleaned_u8.shape[0], cleaned_u8.shape[1], 3), dtype=np.uint8)
+    out_bgr = np.zeros((cleaned.shape[0], cleaned.shape[1], 3), dtype=np.uint8)
     green_bgr = np.array([green_rgb[2], green_rgb[1], green_rgb[0]], dtype=np.float32)
     out_bgr[:, :, :] = np.rint(alpha_f[:, :, None] * green_bgr[None, None, :]).astype(np.uint8)
     return out_bgr
-
-
-def zhang_suen_thinning(binary_u8: np.ndarray) -> np.ndarray:
-    """Compute a 1-pixel-wide 8-connected morphological skeleton via vectorized Zhang-Suen thinning."""
-    img = (binary_u8 > 0).astype(np.uint8)
-    nz_r, nz_c = np.nonzero(img)
-    if len(nz_r) == 0:
-        return img
-
-    r0 = max(0, int(nz_r.min()) - 1)
-    r1 = min(img.shape[0], int(nz_r.max()) + 2)
-    c0 = max(0, int(nz_c.min()) - 1)
-    c1 = min(img.shape[1], int(nz_c.max()) + 2)
-    sub = np.pad(img[r0:r1, c0:c1], 1, mode="constant", constant_values=0)
-
-    def _thin_step(m: np.ndarray, step_num: int) -> np.ndarray:
-        p2, p3, p4 = m[:-2, 1:-1], m[:-2, 2:], m[1:-1, 2:]
-        p5, p6, p7 = m[2:, 2:], m[2:, 1:-1], m[2:, :-2]
-        p8, p9 = m[1:-1, :-2], m[:-2, :-2]
-        center = m[1:-1, 1:-1]
-        nb = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
-        trans = (
-            ((p2 == 0) & (p3 == 1)).astype(np.uint8)
-            + ((p3 == 0) & (p4 == 1)).astype(np.uint8)
-            + ((p4 == 0) & (p5 == 1)).astype(np.uint8)
-            + ((p5 == 0) & (p6 == 1)).astype(np.uint8)
-            + ((p6 == 0) & (p7 == 1)).astype(np.uint8)
-            + ((p7 == 0) & (p8 == 1)).astype(np.uint8)
-            + ((p8 == 0) & (p9 == 1)).astype(np.uint8)
-            + ((p9 == 0) & (p2 == 1)).astype(np.uint8)
-        )
-        if step_num == 0:
-            cond = (p2 * p4 * p6 == 0) & (p4 * p6 * p8 == 0)
-        else:
-            cond = (p2 * p4 * p8 == 0) & (p2 * p6 * p8 == 0)
-        return (center == 1) & (nb >= 2) & (nb <= 6) & (trans == 1) & cond
-
-    while True:
-        changed = False
-        for step_num in (0, 1):
-            rm = _thin_step(sub, step_num)
-            if np.any(rm):
-                sub[1:-1, 1:-1][rm] = 0
-                changed = True
-        if not changed:
-            break
-
-    out = np.zeros_like(img)
-    out[r0:r1, c0:c1] = sub[1:-1, 1:-1]
-    return out
-
-
-def uniform_width_road_mask(road_mask_u8: np.ndarray) -> tuple[np.ndarray, float]:
-    """Measure average road width along its skeleton and reconstruct a constant-width binary mask."""
-    binary = (road_mask_u8 > 0).astype(np.uint8)
-    if not np.any(binary):
-        return np.zeros_like(road_mask_u8, dtype=np.uint8), 0.0
-
-    skel = zhang_suen_thinning(binary)
-    if not np.any(skel):
-        return (binary * 255).astype(np.uint8), 0.0
-
-    dist_to_edge = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
-    avg_width_px = float(2.0 * np.mean(dist_to_edge[skel > 0]))
-    dist_to_skel = cv2.distanceTransform((skel == 0).astype(np.uint8), cv2.DIST_L2, 5)
-    uniform_mask = np.where(dist_to_skel <= (0.5 * avg_width_px), np.uint8(255), np.uint8(0))
-    return uniform_mask, avg_width_px
-
-
-def clean_road_map_uniform_width(
-    green_map_bgr: np.ndarray,
-    *,
-    edge_sigma_px: float = 4.0,
-    green_rgb: tuple[int, int, int] = (34, 197, 94),
-    road_alpha_threshold: float = 0.5,
-) -> tuple[np.ndarray, float]:
-    """Create a cleaned green-on-black road map with uniform width equal to the segmented road's average width."""
-    alpha = np.clip(green_map_bgr[:, :, 1].astype(np.float32) / float(green_rgb[1]), 0.0, 1.0)
-    road_mask = (alpha >= road_alpha_threshold).astype(np.uint8) * 255
-    uniform_mask, avg_width_px = uniform_width_road_mask(road_mask)
-    cleaned_bgr = _render_green_black(uniform_mask, edge_sigma_px=edge_sigma_px, green_rgb=green_rgb)
-    return cleaned_bgr, avg_width_px

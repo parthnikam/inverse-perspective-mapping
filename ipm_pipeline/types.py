@@ -150,6 +150,7 @@ class SensorRig:
     camera_heights: dict[str, float] = field(default_factory=dict)
     camera_links: dict[str, str] = field(default_factory=dict)
     ground_link: str | None = None
+    has_lidar: bool = False
 
     @property
     def gps_in_base(self) -> np.ndarray:

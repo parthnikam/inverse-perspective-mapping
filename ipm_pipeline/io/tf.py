@@ -113,4 +113,5 @@ def build_sensor_rig_from_tf(
         camera_transforms=camera_transforms,
         camera_heights=camera_heights,
         camera_links=camera_links,
+        has_lidar=(("base_link", "velodyne") in tf_static or tf_path.is_file()),
     )
