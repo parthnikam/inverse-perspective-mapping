@@ -9,6 +9,7 @@ from pathlib import Path
 from ipm_pipeline import (
     build_ipm_road_map,
     build_lidar_and_overlay,
+    calibrate_camera_extrinsics_from_lidar,
     calibrate_camera_heights_from_lidar,
     load_fused_trajectory,
 )
@@ -47,6 +48,9 @@ def main() -> None:
         cameras = calibrate_camera_heights_from_lidar(
             cameras, rig, traj, lidar_dir, use_dyn_attitude=not args.no_dyn_attitude
         )
+    user_rot_override = (args.cam_pitch != 0.0) or (args.cam_yaw != 0.0) or (args.cam_roll != 0.0)
+    if not args.no_extrinsic_calib and not user_rot_override:
+        cameras = calibrate_camera_extrinsics_from_lidar(cameras, rig, traj, lidar_dir)
 
     print(
         f"[Fusion] {len(traj.t_gps)} GPS, {len(traj.t_imu)} IMU | "
@@ -74,11 +78,15 @@ def main() -> None:
         prob_threshold=args.prob_threshold,
         min_mask_frac=args.min_mask_frac,
         close_m=args.close_m,
+        bridge_unseen_m=args.bridge_unseen_m,
         edge_sigma_px=args.edge_sigma,
         max_gsd_m=args.max_gsd,
         use_dyn_attitude=not args.no_dyn_attitude,
         max_frames=args.max_frames,
         debug_dir=args.debug_dir.expanduser().resolve() if args.debug_dir else None,
+        lidar_dir=lidar_dir,
+        rig=rig,
+        use_lidar_normal_plane=not args.no_lidar_normal,
     )
 
     if not args.skip_lidar:

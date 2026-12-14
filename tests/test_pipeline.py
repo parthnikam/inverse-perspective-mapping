@@ -35,6 +35,7 @@ from ipm_pipeline import (
     rot_y,
     rot_z,
     segment_and_stitch_pointclouds,
+    segment_ground_ransac_csf,
     statistical_outlier_removal,
     stylize_green_black,
 )
@@ -409,8 +410,7 @@ camera_matrix:
                 [
                     sys.executable,
                     str(REPO_ROOT / "lidar_topdown_overlay.py"),
-                    "--data-dir", str(data_dir),
-                    "--urdf", str(urdf_path),
+                    "--pcd", str(stitched_pcd),
                     "--output-dir", str(standalone_out),
                 ],
                 capture_output=True,
@@ -419,6 +419,7 @@ camera_matrix:
             )
             self.assertEqual(l_res.returncode, 0, msg=l_res.stdout + "\n" + l_res.stderr)
             self.assertTrue((standalone_out / "lidar_ipm_overlay.png").is_file())
+            self.assertTrue((standalone_out / "lidar_ipm_overlay.pcd").is_file())
 
     def test_mixed_dtype_livox_binary_pcd_and_mismatched_counts(self) -> None:
         dt = np.dtype([
@@ -762,6 +763,306 @@ camera_matrix:
             self.assertEqual([r[2] for r in rows], lon_strs)
             cleaned_alts = np.array([float(r[3]) for r in rows])
             self.assertLess(float(np.abs(cleaned_alts - np.array(true_alts)).max()), 0.05)
+
+    def test_ransac_and_inverted_cloth_ground_segmentation(self) -> None:
+        rng = np.random.default_rng(7)
+        gx, gy = np.meshgrid(np.linspace(-20.0, 20.0, 65), np.linspace(-12.0, 12.0, 40))
+        gx, gy = gx.ravel(), gy.ravel()
+        gz = 0.04 * gx + 0.02 * np.sin(0.2 * gx) + rng.normal(0.0, 0.015, size=len(gx))
+
+        curb_mask = np.abs(gy) > 5.0
+        gz[curb_mask] += 0.22
+
+        bldg_x = rng.uniform(-18.0, 18.0, 400)
+        bldg_y = np.where(rng.random(400) > 0.5, rng.uniform(8.2, 11.5, 400), rng.uniform(-11.5, -8.2, 400))
+        bldg_z = 0.04 * bldg_x + rng.uniform(0.3, 12.0, 400)
+
+        pts = np.vstack([
+            np.column_stack([gx, gy, gz]),
+            np.column_stack([bldg_x, bldg_y, bldg_z]),
+            np.array([[0.0, 0.0, -5.0]]),
+        ]).astype(np.float32)
+
+        is_ground, _, stats = segment_ground_ransac_csf(pts)
+        n_base = len(gx)
+        self.assertGreater(float(is_ground[:n_base][~curb_mask].mean()), 0.96)
+        self.assertLess(float(is_ground[:n_base][curb_mask].mean()), 0.05)
+        self.assertLess(float(is_ground[n_base:-1].mean()), 0.02)
+        self.assertFalse(bool(is_ground[-1]))
+        self.assertGreater(stats["tiles_fitted"], 0)
+
+    def test_single_pcd_overlay_colors_ground_green_and_rest_blue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            # Build a synthetic green IPM road map: road stripe for y in [-3, +3], x in [0, 30]
+            ipm_h, ipm_w = 400, 700
+            res = 0.05
+            east_min, north_max = -2.0, 10.0
+            ipm_img = np.zeros((ipm_h, ipm_w, 3), dtype=np.uint8)
+            for row in range(ipm_h):
+                wn = north_max - row * res
+                if -3.0 <= wn <= 3.0:
+                    ipm_img[row, 40:640] = (94, 197, 34)  # BGR of #22C55E
+            cv2.imwrite(str(out_dir / "ipm_road_map_green.png"), ipm_img)
+            (out_dir / "ipm_road_map_metadata.json").write_text(
+                json.dumps({"east_min_m": east_min, "north_max_m": north_max, "resolution_m_per_px": res}),
+                encoding="utf-8",
+            )
+
+            # Build single ENU .pcd with road (y in [-3,3]), off-road grass ground (y in [3.5,6]), and building wall (z=1..9m)
+            rx, ry = np.meshgrid(np.linspace(1.0, 28.0, 55), np.linspace(-6.0, 6.0, 25))
+            rx, ry = rx.ravel(), ry.ravel()
+            rz = 0.03 * rx
+            bx = np.linspace(2.0, 27.0, 60)
+            by = np.full_like(bx, 1.5)  # directly overlapping road XY, but high Z (overhang / pole / bridge)
+            bz = 0.03 * bx + np.linspace(1.0, 9.0, 60)
+
+            all_xyz = np.vstack([np.column_stack([rx, ry, rz]), np.column_stack([bx, by, bz])]).astype(np.float32)
+            in_pcd = root / "scene.pcd"
+            with PointCloudStreamWriter(in_pcd) as pw:
+                pw.write_chunk(
+                    all_xyz,
+                    np.ones(len(all_xyz), dtype=np.float32),
+                    np.zeros(len(all_xyz), dtype=np.uint32),
+                    np.full((len(all_xyz), 3), 255, dtype=np.uint8),
+                )
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "lidar_topdown_overlay.py"),
+                    "--pcd", str(in_pcd),
+                    "--output-dir", str(out_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + "\n" + proc.stderr)
+            out_pcd = out_dir / "lidar_ipm_overlay.pcd"
+            self.assertTrue(out_pcd.is_file())
+            self.assertTrue((out_dir / "lidar_topdown_map.png").is_file())
+            self.assertTrue((out_dir / "lidar_ipm_overlay.png").is_file())
+
+            ox, _, ol, orgb = load_labeled_pointcloud(out_pcd)
+            road_ground = (ox[:, 1] >= -2.9) & (ox[:, 1] <= 2.9) & (np.abs(ox[:, 2] - 0.03 * ox[:, 0]) < 0.05)
+            off_road_ground = (np.abs(ox[:, 1]) > 3.2) & (np.abs(ox[:, 2] - 0.03 * ox[:, 0]) < 0.05)
+            overhang = (ox[:, 2] - 0.03 * ox[:, 0]) > 0.5
+
+            self.assertTrue(np.all(ol[road_ground] == 1))
+            self.assertTrue(np.all(ol[off_road_ground] == 0))
+            self.assertTrue(np.all(ol[overhang] == 0))
+
+            # Green (#22C55E -> G > R, G > B) on intersected road-ground; blue (B > G, B > R) on rest
+            self.assertTrue(np.all((orgb[ol == 1, 1] > orgb[ol == 1, 0]) & (orgb[ol == 1, 1] > orgb[ol == 1, 2])))
+            self.assertTrue(np.all((orgb[ol == 0, 2] > orgb[ol == 0, 0]) & (orgb[ol == 0, 2] > orgb[ol == 0, 1])))
+
+    def test_play_gocart_mouse_orbit_extrinsic(self) -> None:
+        import play_gocart_in_lidar as pg
+
+        front = np.array([-1.0, 0.0, 0.35], dtype=np.float64)
+        front /= np.linalg.norm(front)
+        right = np.cross(np.array([0.0, 0.0, 1.0]), front)
+        right /= np.linalg.norm(right)
+        up = np.cross(front, right)
+        up /= np.linalg.norm(up)
+
+        dist = 10.0
+        cam_pos = -dist * front
+        R0 = np.vstack((right, -up, front))
+        E0 = np.eye(4, dtype=np.float64)
+        E0[:3, :3] = R0
+        E0[:3, 3] = -R0 @ cam_pos
+
+        # Horizontal orbit keeps height constant, preserves pivot distance, and keeps horizon flat
+        E_h = pg.orbit_camera_extrinsic(E0, dist, 150.0, 0.0)
+        c_h = -E_h[:3, :3].T @ E_h[:3, 3]
+        self.assertAlmostEqual(float(c_h[2]), float(cam_pos[2]), places=6)
+        self.assertAlmostEqual(float(E_h[0, 2]), 0.0, places=6)
+        self.assertAlmostEqual(float(np.linalg.norm(c_h + dist * E_h[2, :3])), 0.0, places=5)
+
+        # Vertical orbit adjusts elevation smoothly while keeping pivot fixed
+        E_v = pg.orbit_camera_extrinsic(E_h, dist, 0.0, 80.0)
+        c_v = -E_v[:3, :3].T @ E_v[:3, 3]
+        self.assertLess(float(c_v[2]), float(c_h[2]))
+        self.assertAlmostEqual(float(E_v[0, 2]), 0.0, places=6)
+        self.assertAlmostEqual(float(np.linalg.norm(c_v + dist * E_v[2, :3])), 0.0, places=5)
+
+    def test_detect_chassis_occlusion_mask_excludes_bottom_silhouette(self) -> None:
+        from ipm_pipeline.ipm import detect_chassis_occlusion_mask
+
+        h, w = 120, 160
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            paths = []
+            for i in range(6):
+                mask = np.zeros((h, w), dtype=np.uint8)
+                # Driving road varies upper region, while stationary chassis occupies bottom-center
+                mask[int(0.45 * h) : h, :] = 255
+                mask[int(0.65 * h) : h, int(0.30 * w) : int(0.70 * w)] = 0
+                p = td_path / f"{100 + i}_000000000.png"
+                cv2.imwrite(str(p), mask)
+                paths.append(p)
+
+            valid = detect_chassis_occlusion_mask(paths, w, h, edge_dilate_px=5)
+            self.assertIsNotNone(valid)
+            assert valid is not None
+            self.assertEqual(valid.shape, (h, w))
+            # Stationary bottom chassis center is excluded; clear upper road remains valid
+            self.assertFalse(bool(valid[h - 10, w // 2]))
+            self.assertTrue(bool(valid[int(0.50 * h), w // 2]))
+
+            # Masks without bottom silhouette return None
+            clear_paths = []
+            for i in range(6):
+                full_road = np.full((h, w), 255, dtype=np.uint8)
+                p = td_path / f"clear_{i}.png"
+                cv2.imwrite(str(p), full_road)
+                clear_paths.append(p)
+            self.assertIsNone(detect_chassis_occlusion_mask(clear_paths, w, h))
+
+    def test_normal_plane_raycast_matches_sloped_lidar_plane(self) -> None:
+        from ipm_pipeline.geometry import Transform3D
+        from ipm_pipeline.ipm import project_frame_ipm
+        from ipm_pipeline.types import CameraConfig, CameraExtrinsics, CameraIntrinsics
+
+        h_cam = 0.50
+        intr = CameraIntrinsics(width=640, height=480, fx=400.0, fy=400.0, cx=320.0, cy=240.0)
+        ext = CameraExtrinsics.from_transforms(
+            T_base_cam=Transform3D(np.eye(3, dtype=np.float64), np.array([0.5, 0.0, h_cam], dtype=np.float64)),
+            T_base_gps=Transform3D(np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64)),
+            height_above_ground=h_cam,
+            frame_convention="ros",
+        )
+        cfg = CameraConfig(name="test_cam", intrinsics=intr, extrinsics=ext)
+        a_g, b_g, c_g = 0.06, -0.03, -0.45
+        cam_b = np.array([0.5, 0.0, h_cam], dtype=np.float64)
+
+        u, v, we, wn, weights, valid = project_frame_ipm(
+            cam_e=0.0,
+            cam_n=0.0,
+            yaw=0.0,
+            roll=0.0,
+            pitch=0.0,
+            cfg=cfg,
+            res=0.25,
+            fwd_min=2.0,
+            fwd_max=6.0,
+            lat_half=2.0,
+            max_gsd_m=0.5,
+            ground_plane_abc=(a_g, b_g, c_g),
+            cam_in_base=cam_b,
+        )
+        self.assertTrue(np.any(valid))
+        r_idx, c_idx = np.nonzero(valid)
+        r0, c0 = int(r_idx[len(r_idx) // 2]), int(c_idx[len(c_idx) // 2])
+        dx, dy = float(we[r0, c0]), float(wn[r0, c0])
+        dz_expected = a_g * (cam_b[0] + dx) + b_g * (cam_b[1] + dy) + c_g - cam_b[2]
+
+        r_opt_world = ext.effective_r_base_opt().T
+        p_opt = r_opt_world @ np.array([dx, dy, dz_expected], dtype=np.float64)
+        u_exp = intr.fx * (p_opt[0] / p_opt[2]) + intr.cx
+        v_exp = intr.fy * (p_opt[1] / p_opt[2]) + intr.cy
+        self.assertAlmostEqual(float(u[r0, c0]), float(u_exp), places=3)
+        self.assertAlmostEqual(float(v[r0, c0]), float(v_exp), places=3)
+        self.assertGreater(float(weights[r0, c0]), 0.0)
+
+    def test_motion_weight_and_unseen_bridge_respect_non_road(self) -> None:
+        from ipm_pipeline.ipm import compute_motion_frame_weight, stylize_green_black
+
+        # Stationary duplicate pose is strongly downweighted; moving >=0.5m keeps full weight 1.0
+        p0 = (10.0, 20.0, 0.2, 0.0, 0.0)
+        self.assertEqual(compute_motion_frame_weight(p0, None), 1.0)
+        self.assertAlmostEqual(compute_motion_frame_weight(p0, p0), 0.05, places=6)
+        self.assertAlmostEqual(compute_motion_frame_weight((10.6, 20.0, 0.2, 0.0, 0.0), p0), 1.0, places=6)
+
+        # Two large road halves separated by a narrow unseen wedge (seen==0)
+        # while a flanking sidewalk stripe is observed non-road (seen>0, prob=0).
+        res = 0.05
+        prob = np.zeros((140, 240), dtype=np.float32)
+        seen = np.zeros((140, 240), dtype=np.float32)
+        prob[30:110, 20:105] = 0.95
+        seen[30:110, 20:105] = 2.0
+        prob[30:110, 120:205] = 0.95
+        seen[30:110, 120:205] = 2.0  # 15 px = 0.75 m unseen gap (< bridge_unseen_m=1.6 m)
+        # Observed non-road sidewalk directly above/below road (must never spill into)
+        prob[10:30, 20:205] = 0.0
+        seen[10:30, 20:205] = 2.0
+
+        bridged = stylize_green_black(
+            prob,
+            seen,
+            prob_threshold=0.5,
+            close_m=0.0,
+            padding_px=0,
+            resolution_m=res,
+            bridge_unseen_m=1.6,
+            trim_thin_m=0.0,
+        )
+        g_mask = (bridged[:, :, 1] > 100).astype(np.uint8)
+        num_cc, _ = cv2.connectedComponents(g_mask)
+        self.assertEqual(num_cc - 1, 1)
+        self.assertGreater(int(g_mask[65, 112]), 0)
+        self.assertEqual(int(g_mask[20, 112]), 0)
+
+    def test_play_gocart_csf_ransac_ground_overlay_and_z_surface(self) -> None:
+        import open3d as o3d
+        import play_gocart_in_lidar as pg
+        from ipm_pipeline.lidar import segment_ground_ransac_csf
+
+        # Sloped road ground (z = 0.04 * x) plus an overhanging/elevated obstacle directly inside road XY
+        rx, ry = np.meshgrid(np.linspace(0.0, 20.0, 41), np.linspace(-3.0, 3.0, 13))
+        rx, ry = rx.ravel(), ry.ravel()
+        rz = 0.04 * rx
+        wx = np.linspace(4.0, 16.0, 25)
+        wy = np.full_like(wx, 0.5)
+        wz = 0.04 * wx + 0.45  # curb / obstacle block inside road bounds
+        xyz = np.vstack([np.column_stack([rx, ry, rz]), np.column_stack([wx, wy, wz])]).astype(np.float64)
+
+        is_ground, z_ref, _ = segment_ground_ransac_csf(xyz, cloth_resolution=0.5, ransac_distance=0.06)
+        n_ground_pts = len(rx)
+        self.assertTrue(np.all(is_ground[:n_ground_pts]))
+        self.assertFalse(np.any(is_ground[n_ground_pts:]))
+
+        poses_xyz = np.column_stack([np.linspace(0.0, 20.0, 11), np.zeros(11), 0.04 * np.linspace(0.0, 20.0, 11)])
+        blue_colors = pg._blue_height_colormap(xyz[:, 2])
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            map_img = np.zeros((160, 400, 3), dtype=np.uint8)
+            map_img[40:120, 40:360] = (94, 197, 34)  # green road covering y in [-2, 2], x in [1, 17]
+            map_p = td_path / "ipm.png"
+            meta_p = td_path / "ipm_meta.json"
+            cv2.imwrite(str(map_p), map_img)
+            meta_p.write_text(json.dumps({"east_min_m": -1.0, "north_max_m": 4.0, "resolution_m_per_px": 0.05}), encoding="utf-8")
+
+            ov = pg._StaticIPMOverlay(
+                map_p,
+                meta_p,
+                xyz,
+                poses_xyz,
+                blue_colors,
+                is_ground=is_ground,
+                z_ground_ref=z_ref,
+            )
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = o3d.utility.Vector3dVector(xyz)
+            sheet = o3d.geometry.PointCloud()
+            outline = o3d.geometry.LineSet()
+            ov.update_3d_scene(pcd, sheet, outline, True)
+            cols = np.asarray(pcd.colors)
+
+            in_green_road = (np.abs(xyz[:n_ground_pts, 1]) <= 1.8) & (xyz[:n_ground_pts, 0] >= 1.2) & (xyz[:n_ground_pts, 0] <= 16.8)
+            self.assertTrue(np.allclose(cols[:n_ground_pts][in_green_road], pg.LIGHT_GREEN_RGB, atol=1e-4))
+            # Elevated points inside road XY stay blue (not turned green)
+            self.assertTrue(np.allclose(cols[n_ground_pts:], blue_colors[n_ground_pts:], atol=1e-4))
+            # 3D sheet Z hugs sloped ground plane (~0.04 * x - 0.025)
+            sheet_pts = np.asarray(sheet.points)
+            self.assertGreater(len(sheet_pts), 50)
+            self.assertLess(float(np.max(np.abs(sheet_pts[:, 2] - (0.04 * sheet_pts[:, 0] - 0.025)))), 0.06)
 
 
 if __name__ == "__main__":

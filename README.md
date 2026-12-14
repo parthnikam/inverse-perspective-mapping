@@ -12,7 +12,7 @@ Turns camera road masks, GPS, IMU, and LiDAR scans into:
 ### Runnable Scripts
 - `run_full_pipeline.py` — Runs the full workflow in one go: builds the top-down road map from camera masks, builds the top-down LiDAR map, and creates the overlay image.
 - `build_campus_ipm_map.py` — Builds only the top-down green-on-black road map (`ipm_road_map_green.png` + metadata JSON) from camera masks, GPS, and IMU.
-- `lidar_topdown_overlay.py` — Builds the top-down LiDAR map and overlays an existing road map onto it.
+- `lidar_topdown_overlay.py` — Overlays an existing green IPM road map onto a single `.pcd` file, finds intersecting ground points via RANSAC + Inverted Cloth Simulation, and saves a green/blue colored `.pcd` + top-down PNGs.
 - `segment_lidar_ground_plane.py` — Labels LiDAR ground points that fall inside the road map and stitches all scans into a single `.pcd` or `.ply` 3D point cloud.
 
 ### Library (`ipm_pipeline/`)
@@ -70,12 +70,11 @@ python3 build_campus_ipm_map.py \
   --output-dir /path/to/output
 ```
 
-### 3. LiDAR Top-Down Map + Overlay
-Uses the road map already saved in `--output-dir`:
+### 3. LiDAR Overlay + Ground Intersection on a Single `.pcd`
+Uses `--pcd` (e.g. from `clean_lidar_data.py` or a stitched scan) and overlays the road map already saved in `--output-dir`, coloring intersecting ground points green and everything else blue:
 ```bash
 python3 lidar_topdown_overlay.py \
-  --data-dir /path/to/dataset \
-  --urdf /path/to/rover.urdf \
+  --pcd /path/to/cleaned_cloud.pcd \
   --output-dir /path/to/output
 ```
 
@@ -122,6 +121,9 @@ python3 segment_lidar_ground_plane.py \
 | `--cam-height` | from URDF (or `0.72`) | Override camera height above ground in meters. |
 | `--cam-pitch`, `--cam-yaw`, `--cam-roll` | `0.0` | Extra camera angle adjustments in degrees (pitch down, yaw left, roll). |
 | `--no-dyn-attitude` | off | Turn off IMU tilt (roll/pitch) stabilization. |
+| `--no-lidar-height` | off | Skip automatic camera height estimation from LiDAR ground scans. |
+| `--no-extrinsic-calib` | off | Skip automatic per-camera `yaw`/`pitch`/`roll` calibration against LiDAR edges. |
+| `--no-lidar-normal` | off | Project onto a flat horizontal plane instead of local LiDAR normal ground planes. |
 
 ### Road Map Projection Settings
 | Flag | Default | Meaning |
@@ -129,9 +131,12 @@ python3 segment_lidar_ground_plane.py \
 | `--resolution` | `0.05` | Map pixel size in meters (e.g. `0.05` = 5 cm per pixel). |
 | `--fwd-min`, `--fwd-max` | `1.8`, `13.5` | Closest and farthest forward distance from the camera to project onto the map (meters). |
 | `--lat` | `11.0` | Side-to-side half-width of the projected area per frame (meters). |
-| `--prob-threshold` | `0.40` | Minimum weighted road score (`0` to `1`) for a cell to count as road. |
+| `--prob-threshold` | `0.50` | Minimum weighted road score (`0` to `1`) for a cell to count as road. |
 | `--min-mask-frac` | `0.12` | Skip frames where less than this fraction of the mask is road (filters blank/bad masks). |
-| `--close-m` | `2.0` | Size in meters of the gap-filling filter applied to the final road mask. |
+| `--close-m` | `0.25` | Size in meters of the morphological close filter applied to the final road mask. |
+| `--bridge-unseen-m` | `1.6` | Bridge narrow unseen blind spots (`m`) without crossing pixels observed as non-road (`0` disables). |
+| `--edge-sigma` | `0.0` | Optional Gaussian edge blur sigma in pixels (`0` keeps crisp binary edges). |
+| `--max-gsd` | `0.25` | Max ground meters per image pixel cutoff (`0` disables; suppresses grazing horizon spikes). |
 | `--max-frames` | all | Maximum number of mask frames to process per camera. |
 
 ### LiDAR & 3D Segmentation Settings
@@ -143,7 +148,10 @@ python3 segment_lidar_ground_plane.py \
 | `--max-scans` | all | Maximum number of LiDAR scans to process. |
 | `--ipm-map` | `<output-dir>/ipm_road_map_green.png` | Road map image to overlay or use for segmentation. |
 | `--ipm-meta` | `<output-dir>/ipm_road_map_metadata.json` | Metadata JSON matching `--ipm-map`. |
-| `--output` | `<output-dir>/segmented_stitched_lidar.pcd` | Output path for the stitched 3D point cloud (`.pcd` or `.ply`). |
+| `--output` | `<output-dir>/segmented_stitched_lidar.pcd` (or `<output-dir>/lidar_ipm_overlay.pcd`) | Output path for the `.pcd` or `.ply` point cloud. |
+| `--pcd` | required (`lidar_topdown_overlay.py`) | Input single `.pcd`/`.ply` cloud in ENU coordinates for `lidar_topdown_overlay.py`. |
+| `--cloth-resolution`, `--cloth-threshold` | `0.5`, `0.15` | Inverted Cloth Simulation grid spacing and height cutoff (m). |
+| `--ransac-tile-size`, `--ransac-distance` | `18.0`, `0.06` | Tiled RANSAC plane window size and inlier tolerance (m). |
 | `--ground-only-output` | off | Optional `.pcd`/`.ply` path to save only the labeled road points. |
 | `--save-per-scan-dir` | off | Optional folder to save each segmented scan individually. |
 | `--z-min`, `--z-max` | `-0.5`, `8.0` | Keep LiDAR points within this height range relative to the local ground (meters). |
@@ -160,6 +168,7 @@ Saved inside `--output-dir`:
 - `ipm_road_map_green.png` — Top-down green road map on a black background.
 - `ipm_road_map_metadata.json` — Map bounds, resolution, camera stats, and origin coordinates.
 - `lidar_topdown_map.png` — Top-down LiDAR intensity/height map.
+- `lidar_ipm_overlay.pcd` — Input `--pcd` colored green on intersecting ground points (`label=1`) and blue elsewhere (`label=0`).
 - `lidar_ipm_overlay.png` — LiDAR map with the green road map overlaid on top.
 - `lidar_topdown_metadata.json` — LiDAR map bounds, scan counts, and resolution.
 - `segmented_stitched_lidar.pcd` — Combined 3D point cloud with labeled road points (when running `segment_lidar_ground_plane.py`).

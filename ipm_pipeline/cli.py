@@ -100,9 +100,25 @@ def add_ipm_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--prob-threshold", type=float, default=0.50, help="Road probability threshold (0-1).")
     ap.add_argument("--min-mask-frac", type=float, default=0.12, help="Skip blank/failed masks below this road ratio.")
     ap.add_argument("--close-m", type=float, default=0.25, help="Morphological close kernel diameter (m).")
+    ap.add_argument(
+        "--bridge-unseen-m",
+        type=float,
+        default=1.6,
+        help="Bridge unseen inter-frame blind wedges (m) without crossing observed non-road pixels (0 disables).",
+    )
     ap.add_argument("--edge-sigma", type=float, default=0.0, help="Optional edge blur sigma (px; 0 = crisp edges).")
     ap.add_argument("--max-gsd", type=float, default=0.25, help="Max ground meters/image-pixel cutoff (rejects grazing spikes; 0 disables).")
     ap.add_argument("--no-lidar-height", action="store_true", help="Do not refine camera height using LiDAR ground plane.")
+    ap.add_argument(
+        "--no-extrinsic-calib",
+        action="store_true",
+        help="Do not refine camera yaw/pitch/roll from LiDAR-to-image edge alignment.",
+    )
+    ap.add_argument(
+        "--no-lidar-normal",
+        action="store_true",
+        help="Do not ray-cast onto local LiDAR normal ground planes (use flat horizontal plane instead).",
+    )
     ap.add_argument("--max-frames", type=int, default=None, help="Optional cap on processed mask frames per camera.")
 
 
@@ -114,6 +130,23 @@ def add_lidar_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--max-range", type=float, default=35.0, help="Ignore LiDAR returns farther than this (m).")
     ap.add_argument("--stride", type=int, default=1, help="Process every N-th LiDAR scan.")
     ap.add_argument("--max-scans", type=int, default=None, help="Optional cap on processed LiDAR scans.")
+
+
+def add_csf_ransac_args(ap: argparse.ArgumentParser) -> None:
+    """Attach Inverted Cloth Simulation (CSF) + Tiled RANSAC ground segmentation CLI options."""
+    ap.add_argument("--cloth-resolution", type=float, default=0.5, help="Inverted cloth grid spacing (m).")
+    ap.add_argument("--cloth-threshold", type=float, default=0.15, help="Max |Z - cloth| distance (m) for CSF ground.")
+    ap.add_argument("--cloth-iterations", type=int, default=200, help="Max iterations for Inverted Cloth Simulation.")
+    ap.add_argument("--cloth-rigidness", type=int, default=3, help="Cloth rigidness / spring relaxation substeps per step.")
+    ap.add_argument("--ransac-tile-size", type=float, default=18.0, help="Spatial tile size (m) for local RANSAC ground planes.")
+    ap.add_argument("--ransac-distance", type=float, default=0.06, help="Point-to-plane inlier distance (m) for RANSAC.")
+    ap.add_argument("--ransac-iterations", type=int, default=250, help="RANSAC plane hypotheses per tile.")
+    ap.add_argument(
+        "--min-normal-z",
+        type=float,
+        default=0.85,
+        help="Minimum Z component of unit ground plane normal (rejects vertical walls).",
+    )
 
 
 def _parse_kv_pairs(items: list[str], flag: str) -> dict[str, str]:

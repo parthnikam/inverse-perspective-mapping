@@ -27,9 +27,10 @@ from .io import (
     write_image,
     write_json,
 )
-from .ipm import IPMGridAccumulator, stylize_green_black
+from .ipm import IPMGridAccumulator, detect_chassis_occlusion_mask, stylize_green_black
 from .lidar import (
     LidarGridAccumulator,
+    colorize_ground_green_rest_blue,
     colorize_ground_points,
     create_aligned_overlay,
     estimate_local_ground_z,
@@ -38,11 +39,12 @@ from .lidar import (
     fit_local_ground_plane_with_status,
     level_points_to_enu,
     remap_raster_to_grid,
+    segment_ground_ransac_csf,
     statistical_outlier_removal,
     transform_scan_to_level,
     voxel_downsample_labeled,
 )
-from .geometry import rot_x, rot_y
+from .geometry import rot_x, rot_y, rot_z
 from .types import CameraConfig, CameraExtrinsics, GeoGridSpec, SensorRig
 
 
@@ -187,6 +189,230 @@ def calibrate_camera_heights_from_lidar(
     return calibrated
 
 
+def _find_sibling_raw_image_dir(mask_dir: Path) -> Path | None:
+    """Locate a sibling timestamped color image directory alongside a mask folder."""
+    parent = mask_dir.parent
+    for name in ("image_rect_color", "image_undistorted", "images", "image", "rgb", "color"):
+        cand = parent / name
+        if cand.is_dir() and list_mask_files(cand, max_frames=2):
+            return cand
+    return None
+
+
+def calibrate_camera_extrinsics_from_lidar(
+    cameras: Sequence[CameraMaskInput],
+    rig: SensorRig,
+    traj: FusedTrajectory,
+    lidar_dir: Path,
+    *,
+    max_scans: int = 8,
+) -> list[CameraMaskInput]:
+    """Refine each camera's 3D orientation (yaw/pitch/roll in base_link) using LiDAR-to-image edge alignment.
+
+    Requires raw color images in a sibling folder (e.g. image_rect_color/) alongside each mask_dir.
+    When only masks are available, skips cleanly while keeping URDF extrinsics intact.
+    """
+    if not rig.has_lidar or not lidar_dir.is_dir():
+        return list(cameras)
+
+    all_pcds = sorted(lidar_dir.glob("*.pcd"))
+    if not all_pcds:
+        return list(cameras)
+    pcd_ts = np.array([parse_timestamp_s(p) for p in all_pcds], dtype=np.float64)
+
+    from scipy.optimize import minimize  # type: ignore
+
+    t_start = max(float(traj.t_gps[0]), float(traj.t_imu[0]))
+    t_end = min(float(traj.t_gps[-1]), float(traj.t_imu[-1]))
+
+    calibrated: list[CameraMaskInput] = []
+    for cam in cameras:
+        raw_dir = _find_sibling_raw_image_dir(cam.mask_dir)
+        t_cam_tf = rig.camera_transforms.get(cam.name)
+        if raw_dir is None or t_cam_tf is None:
+            calibrated.append(cam)
+            continue
+
+        all_masks = list_mask_files(cam.mask_dir)
+        valid_masks = [p for p in all_masks if t_start <= parse_timestamp_s(p) <= t_end]
+        raw_imgs = list_mask_files(raw_dir)
+        if not valid_masks or not raw_imgs:
+            calibrated.append(cam)
+            continue
+
+        raw_ts = np.array([parse_timestamp_s(p) for p in raw_imgs], dtype=np.float64)
+        sample_masks = (
+            [valid_masks[int(i)] for i in np.linspace(0, len(valid_masks) - 1, max_scans, dtype=int)]
+            if len(valid_masks) > max_scans
+            else valid_masks
+        )
+
+        cfg = cam.config
+        valid_fov = detect_chassis_occlusion_mask(all_masks, cfg.width, cfg.height, sample_count=60, edge_dilate_px=8)
+        top_cut = int(0.15 * cfg.height)
+        bot_cut = int(0.48 * cfg.height) if valid_fov is None else cfg.height
+
+        frames_data: list[tuple[np.ndarray, np.ndarray]] = []
+        for mp in sample_masks:
+            t_m = parse_timestamp_s(mp)
+            pi = int(np.argmin(np.abs(pcd_ts - t_m)))
+            ri = int(np.argmin(np.abs(raw_ts - t_m)))
+            if abs(float(pcd_ts[pi]) - t_m) > 0.5 or abs(float(raw_ts[ri]) - t_m) > 0.5:
+                continue
+
+            pts_xyzi = load_pcd_xyzi(all_pcds[pi])
+            if len(pts_xyzi) < 50:
+                continue
+            pts_b = rig.T_base_lidar.apply(pts_xyzi[:, :3])
+            p_sub = pts_b[(pts_b[:, 0] > 3.0) & (pts_b[:, 0] < 32.0) & (pts_b[:, 2] > 0.25) & (pts_b[:, 2] < 3.0)]
+            if len(p_sub) < 20:
+                continue
+            az = np.arctan2(p_sub[:, 1], p_sub[:, 0])
+            ps = p_sub[np.argsort(az)]
+            rs = np.linalg.norm(ps, axis=1)
+            jump = np.r_[False, np.abs(np.diff(rs)) > 1.5] | np.r_[np.abs(np.diff(rs)) > 1.5, False]
+            edge_pts = ps[jump]
+            if len(edge_pts) < 12:
+                continue
+
+            im = cv2.imread(str(raw_imgs[ri]), cv2.IMREAD_GRAYSCALE)
+            if im is None:
+                continue
+            if im.shape[1] != cfg.width or im.shape[0] != cfg.height:
+                im = cv2.resize(im, (cfg.width, cfg.height), interpolation=cv2.INTER_AREA)
+
+            edges = cv2.Canny(im, 50, 150)
+            edges[:top_cut, :] = 0
+            if valid_fov is not None:
+                edges[~valid_fov] = 0
+            else:
+                edges[bot_cut:, :] = 0
+            dist_tf = cv2.distanceTransform(255 - edges, cv2.DIST_L2, 3)
+            frames_data.append((edge_pts - t_cam_tf.t[None, :], dist_tf))
+
+        if len(frames_data) < 2:
+            calibrated.append(cam)
+            continue
+
+        r0 = cfg.extrinsics.effective_r_base_opt()
+
+        def _rotation_from_params(yaw_d: float, pitch_d: float, roll_d: float) -> np.ndarray:
+            return rot_z(math.radians(yaw_d)) @ r0 @ rot_x(math.radians(-pitch_d)) @ rot_z(math.radians(roll_d))
+
+        def _edge_cost(params: tuple[float, float, float]) -> float:
+            yaw_d, pitch_d, roll_d = float(params[0]), float(params[1]), float(params[2])
+            if abs(yaw_d) > 25.0 or abs(pitch_d) > 12.0 or abs(roll_d) > 6.0:
+                return 100.0
+            r_opt_base = _rotation_from_params(yaw_d, pitch_d, roll_d).T
+            all_vals: list[np.ndarray] = []
+            for p_rel, dtf in frames_data:
+                po = (r_opt_base @ p_rel.T).T
+                ok = po[:, 2] > 2.0
+                if int(ok.sum()) < 8:
+                    continue
+                u = np.rint(cfg.fx * po[ok, 0] / po[ok, 2] + cfg.cx).astype(int)
+                v = np.rint(cfg.fy * po[ok, 1] / po[ok, 2] + cfg.cy).astype(int)
+                inb = (u >= 0) & (u < cfg.width) & (v >= top_cut) & (v < bot_cut)
+                if int(inb.sum()) < 8:
+                    continue
+                all_vals.append(dtf[v[inb], u[inb]])
+            if not all_vals:
+                return 100.0
+            merged = np.concatenate(all_vals)
+            if len(merged) < 60:
+                return 100.0
+            return float(np.mean(np.minimum(merged, 30.0)))
+
+        base_cost = _edge_cost((0.0, 0.0, 0.0))
+        best_c = base_cost
+        best_params = (0.0, 0.0, 0.0)
+        for yd in np.linspace(-20.0, 20.0, 41):
+            for pd in np.linspace(-6.0, 6.0, 13):
+                c = _edge_cost((float(yd), float(pd), 0.0))
+                if c < best_c:
+                    best_c = c
+                    best_params = (float(yd), float(pd), 0.0)
+
+        opt_res = minimize(_edge_cost, best_params, method="Nelder-Mead", options={"maxiter": 120})
+        y_opt, p_opt, r_opt = float(opt_res.x[0]), float(opt_res.x[1]), float(opt_res.x[2])
+        fin_cost = float(opt_res.fun)
+
+        if fin_cost < min(0.88 * base_cost, 12.0) and (abs(y_opt) > 0.3 or abs(p_opt) > 0.3 or abs(r_opt) > 0.3):
+            r_cal = _rotation_from_params(y_opt, p_opt, r_opt)
+            new_ext = replace(
+                cfg.extrinsics,
+                r_base_opt=r_cal,
+                pitch_deg=0.0,
+                yaw_deg=0.0,
+                roll_deg=0.0,
+            )
+            cam = replace(cam, config=replace(cfg, extrinsics=new_ext))
+            print(
+                f"[Calibration:{cam.name}] Refined extrinsics from LiDAR edges: "
+                f"yaw={y_opt:+.2f} deg, pitch={p_opt:+.2f} deg, roll={r_opt:+.2f} deg "
+                f"(edge err {base_cost:.2f} -> {fin_cost:.2f} px)"
+            )
+        calibrated.append(cam)
+
+    return calibrated
+
+
+def _build_lidar_ground_plane_lookup(
+    timestamps: Sequence[float],
+    rig: SensorRig,
+    lidar_dir: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Pre-fit smoothed local LiDAR ground planes (a, b, c) in base_link for timestamps."""
+    if not rig.has_lidar or not lidar_dir.is_dir() or not timestamps:
+        return None
+    all_pcds = sorted(lidar_dir.glob("*.pcd"))
+    if not all_pcds:
+        return None
+    pcd_ts = np.array([parse_timestamp_s(p) for p in all_pcds], dtype=np.float64)
+
+    # Bucket timestamps at 0.05s resolution so synchronized left/right frames reuse one .pcd load
+    uniq_buckets = sorted({round(float(t) * 20.0) / 20.0 for t in timestamps})
+    planes = np.zeros((len(uniq_buckets), 3), dtype=np.float64)
+    ok_flags = np.zeros(len(uniq_buckets), dtype=bool)
+    last_pi = -1
+    last_plane = (0.0, 0.0, 0.0, False)
+
+    for idx, t in enumerate(uniq_buckets):
+        pi = int(np.argmin(np.abs(pcd_ts - t)))
+        if abs(float(pcd_ts[pi]) - t) > 0.5:
+            continue
+        if pi == last_pi:
+            a, b, c, ok = last_plane
+        else:
+            pts_xyzi = load_pcd_xyzi(all_pcds[pi])
+            if len(pts_xyzi) < 50:
+                continue
+            pts_b = rig.T_base_lidar.apply(pts_xyzi[:, :3])
+            a, b, c, ok = fit_local_ground_plane_with_status(pts_b)
+            last_pi = pi
+            last_plane = (a, b, c, ok)
+        if ok:
+            planes[idx] = (a, b, c)
+            ok_flags[idx] = True
+
+    if int(ok_flags.sum()) < 2:
+        return None
+
+    t_arr = np.asarray(uniq_buckets, dtype=np.float64)
+    valid_i = np.flatnonzero(ok_flags)
+    if not np.all(ok_flags):
+        bad_i = np.flatnonzero(~ok_flags)
+        for col in range(3):
+            planes[bad_i, col] = np.interp(t_arr[bad_i], t_arr[valid_i], planes[valid_i, col])
+
+    from scipy.ndimage import median_filter  # type: ignore
+
+    for col in range(3):
+        planes[:, col] = median_filter(planes[:, col], size=5, mode="nearest")
+
+    return t_arr, planes[:, 0], planes[:, 1], planes[:, 2]
+
+
 def build_ipm_road_map(
     cameras: Sequence[CameraMaskInput],
     traj: FusedTrajectory,
@@ -201,13 +427,17 @@ def build_ipm_road_map(
     prob_threshold: float = 0.50,
     min_mask_frac: float = 0.12,
     close_m: float = 0.25,
+    bridge_unseen_m: float = 1.6,
     edge_sigma_px: float = 0.0,
     max_gsd_m: float = 0.25,
     use_dyn_attitude: bool = True,
     max_frames: int | None = None,
     debug_dir: Path | None = None,
+    lidar_dir: Path | None = None,
+    rig: SensorRig | None = None,
+    use_lidar_normal_plane: bool = True,
 ) -> tuple[Path, Path, dict]:
-    """Project timestamped masks from one or more cameras via IPM and save green-on-black map."""
+    """Ray-cast camera masks onto ENU (via local LiDAR normal planes if available) and save green-on-black map."""
     if not cameras:
         raise ValueError("At least one CameraMaskInput must be provided.")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -224,6 +454,26 @@ def build_ipm_road_map(
     t_start = max(float(traj.t_gps[0]), float(traj.t_imu[0]))
     t_end = min(float(traj.t_gps[-1]), float(traj.t_imu[-1]))
 
+    cam_masks_map: dict[str, list[Path]] = {}
+    all_valid_ts: list[float] = []
+    for cam in cameras:
+        masks = list_mask_files(cam.mask_dir, max_frames=max_frames)
+        cam_masks_map[cam.name] = masks
+        for mp in masks:
+            t = parse_timestamp_s(mp)
+            if t_start <= t <= t_end:
+                all_valid_ts.append(t)
+
+    plane_lookup = (
+        _build_lidar_ground_plane_lookup(all_valid_ts, rig, lidar_dir)
+        if use_lidar_normal_plane and rig is not None and lidar_dir is not None
+        else None
+    )
+    if plane_lookup is not None:
+        print(f"[IPM] Using LiDAR normal ground planes across {len(plane_lookup[0])} timestamps (fwd_min={min(fwd_min, 1.2):.1f} m).")
+
+    from .ipm import compute_motion_frame_weight
+
     total_used = 0
     total_frames = 0
     total_skipped_empty = 0
@@ -232,10 +482,27 @@ def build_ipm_road_map(
 
     for cam in cameras:
         cfg = cam.config
-        masks = list_mask_files(cam.mask_dir, max_frames=max_frames)
+        masks = cam_masks_map[cam.name]
+        chassis_valid = detect_chassis_occlusion_mask(masks, cfg.width, cfg.height)
+        valid_f32 = chassis_valid.astype(np.float32) if chassis_valid is not None else None
+        cam_b = cfg.extrinsics.t_base_cam
+        # When vehicle chassis is masked out cleanly, allow close rays (down to 1.0m) without close holes
+        eff_fwd_min = min(fwd_min, 0.75) if valid_f32 is not None else (min(fwd_min, 1.0) if plane_lookup is not None else fwd_min)
+
+        # Check if height_above_ground was manually overridden significantly relative to median LiDAR fit
+        c_shift = 0.0
+        if plane_lookup is not None:
+            med_a = float(np.median(plane_lookup[1]))
+            med_b = float(np.median(plane_lookup[2]))
+            med_c = float(np.median(plane_lookup[3]))
+            med_h_scan = float(cam_b[2] - (med_a * cam_b[0] + med_b * cam_b[1] + med_c))
+            if abs(med_h_scan - cfg.height_above_ground) > 0.08:
+                c_shift = med_h_scan - cfg.height_above_ground
+
         cam_used = 0
         cam_skipped_empty = 0
         cam_track: list[tuple[int, int]] = []
+        prev_pose: tuple[float, float, float, float, float] | None = None
 
         for idx, mpath in enumerate(masks):
             t = parse_timestamp_s(mpath)
@@ -248,16 +515,30 @@ def build_ipm_road_map(
                 cam_skipped_empty += 1
                 continue
 
+            plane_abc = None
+            if plane_lookup is not None:
+                tp_arr, a_arr, b_arr, c_arr = plane_lookup
+                a_v = float(np.interp(t, tp_arr, a_arr))
+                b_v = float(np.interp(t, tp_arr, b_arr))
+                c_v = float(np.interp(t, tp_arr, c_arr)) + c_shift
+                plane_abc = (a_v, b_v, c_v)
+
             pose = traj.pose_at(t)
+            frame_w = compute_motion_frame_weight(pose, prev_pose)
+            prev_pose = pose
             cam_rc = acc.add_observation(
                 mask_u8=mask,
                 pose=pose,
                 cfg=cfg,
-                fwd_min=fwd_min,
+                fwd_min=eff_fwd_min,
                 fwd_max=fwd_max,
                 lat_half=lat,
                 use_dyn_attitude=use_dyn_attitude,
                 max_gsd_m=max_gsd_m,
+                valid_mask_f32=valid_f32,
+                ground_plane_abc=plane_abc,
+                cam_in_base=cam_b,
+                frame_weight=frame_w,
             )
             cam_track.append(cam_rc)
             cam_used += 1
@@ -273,6 +554,7 @@ def build_ipm_road_map(
             "frames_used": cam_used,
             "frames_total": len(masks),
             "frames_skipped_empty": cam_skipped_empty,
+            "chassis_occlusion_masked": valid_f32 is not None,
             "intrinsics": {"width": cfg.width, "height": cfg.height, "fx": cfg.fx, "fy": cfg.fy, "cx": cfg.cx, "cy": cfg.cy},
             "extrinsics": {
                 "height_above_ground_m": cfg.height_above_ground,
@@ -299,6 +581,7 @@ def build_ipm_road_map(
         edge_sigma_px=edge_sigma_px,
         padding_px=pad_out,
         resolution_m=resolution,
+        bridge_unseen_m=bridge_unseen_m,
     )
 
     out_path = output_dir / output_name
@@ -477,6 +760,130 @@ def build_lidar_and_overlay(
         f"{lidar_map_path.name} & {overlay_path.name} ({lidar_grid.width_px}x{lidar_grid.height_px})"
     )
     return lidar_map_path, overlay_path, meta_path, meta
+
+
+def overlay_ipm_on_pcd(
+    pcd_path: Path,
+    ipm_map_path: Path,
+    ipm_meta_path: Path,
+    output_dir: Path,
+    *,
+    output_pcd_path: Path | None = None,
+    resolution: float = 0.05,
+    road_alpha_threshold: float = 0.5,
+    ground_label: int = 1,
+    cloth_resolution: float = 0.5,
+    cloth_threshold: float = 0.15,
+    cloth_iterations: int = 200,
+    cloth_rigidness: int = 3,
+    ransac_tile_size: float = 18.0,
+    ransac_distance: float = 0.06,
+    ransac_iterations: int = 250,
+    min_normal_z: float = 0.85,
+) -> tuple[Path, Path, Path, Path, dict]:
+    """Overlay green IPM map on a single .pcd, intersect with RANSAC+CSF ground, and save green/blue .pcd + PNGs."""
+    if not pcd_path.is_file():
+        raise FileNotFoundError(f"Point cloud file not found: {pcd_path}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if output_pcd_path is None:
+        output_pcd_path = output_dir / "lidar_ipm_overlay.pcd"
+
+    xyz, intensity, _, _ = load_labeled_pointcloud(pcd_path)
+    finite = np.isfinite(xyz).all(axis=1)
+    xyz = xyz[finite]
+    intensity = intensity[finite]
+    if len(xyz) == 0:
+        raise RuntimeError(f"Point cloud contains no valid finite points: {pcd_path}")
+
+    ipm_bgr, ipm_grid = load_ipm_raster_and_grid(ipm_map_path, ipm_meta_path)
+    drivable_mask = extract_drivable_mask_from_ipm(ipm_bgr, road_alpha_threshold=road_alpha_threshold)
+    ipm_h, ipm_w = drivable_mask.shape
+
+    # Step 1: Detect ground points in the point cloud using Inverted Cloth Simulation + Tiled RANSAC
+    is_ground, z_ground_ref, ground_stats = segment_ground_ransac_csf(
+        xyz,
+        cloth_resolution=cloth_resolution,
+        cloth_threshold=cloth_threshold,
+        cloth_rigidness=cloth_rigidness,
+        cloth_iterations=cloth_iterations,
+        ransac_tile_size=ransac_tile_size,
+        ransac_distance=ransac_distance,
+        ransac_iterations=ransac_iterations,
+        min_normal_z=min_normal_z,
+    )
+
+    # Step 2: Intersect LiDAR ground points with the overlaid IPM green road map
+    cols = np.rint((xyz[:, 0] - ipm_grid.east_min_m) / ipm_grid.resolution_m_per_px).astype(np.int64)
+    rows = np.rint((ipm_grid.north_max_m - xyz[:, 1]) / ipm_grid.resolution_m_per_px).astype(np.int64)
+    in_map = (rows >= 0) & (rows < ipm_h) & (cols >= 0) & (cols < ipm_w)
+
+    in_ipm_road = np.zeros(len(xyz), dtype=bool)
+    if np.any(in_map):
+        in_ipm_road[in_map] = drivable_mask[rows[in_map], cols[in_map]]
+
+    is_road_ground = is_ground & in_ipm_road
+    labels = np.where(is_road_ground, int(ground_label), 0).astype(np.uint32)
+    rgb = colorize_ground_green_rest_blue(xyz, is_road_ground)
+
+    with PointCloudStreamWriter(output_pcd_path) as writer:
+        writer.write_chunk(xyz, intensity, labels, rgb)
+
+    # Step 3: Build top-down LiDAR map and aligned green IPM overlay PNG
+    pad = 2.0
+    e_min = float(xyz[:, 0].min()) - pad
+    e_max = float(xyz[:, 0].max()) + pad
+    n_min = float(xyz[:, 1].min()) - pad
+    n_max = float(xyz[:, 1].max()) + pad
+    eff_res = max(float(resolution), 0.01)
+    est_pixels = math.ceil((e_max - e_min) / eff_res) * math.ceil((n_max - n_min) / eff_res)
+    if est_pixels > 16_000_000:
+        eff_res = math.sqrt(((e_max - e_min) * (n_max - n_min)) / 16_000_000.0)
+
+    z_rel = (xyz[:, 2].astype(np.float64) - z_ground_ref).astype(np.float32)
+    acc = LidarGridAccumulator(e_min, e_max, n_min, n_max, eff_res)
+    acc.add_scan(xyz[:, 0], xyz[:, 1], z_rel, intensity)
+    lidar_bgr, lidar_grid = acc.render_cropped()
+
+    lidar_map_path = output_dir / "lidar_topdown_map.png"
+    write_image(lidar_map_path, lidar_bgr)
+
+    aligned_ipm = remap_raster_to_grid(ipm_bgr, ipm_grid, lidar_grid)
+    overlay_bgr = create_aligned_overlay(lidar_bgr, aligned_ipm)
+    overlay_path = output_dir / "lidar_ipm_overlay.png"
+    write_image(overlay_path, overlay_bgr)
+
+    n_total = int(len(xyz))
+    n_road_ground = int(is_road_ground.sum())
+    meta = {
+        "input_pcd": str(pcd_path),
+        "output_pcd": str(output_pcd_path),
+        "lidar_topdown_map": str(lidar_map_path),
+        "lidar_ipm_overlay": str(overlay_path),
+        "ipm_map": str(ipm_map_path),
+        "ipm_meta": str(ipm_meta_path),
+        "width_px": lidar_grid.width_px,
+        "height_px": lidar_grid.height_px,
+        "resolution_m_per_px": lidar_grid.resolution_m_per_px,
+        "east_min_m": lidar_grid.east_min_m,
+        "north_max_m": lidar_grid.north_max_m,
+        "total_points": n_total,
+        "ipm_overlap_points": int(in_ipm_road.sum()),
+        "intersected_road_ground_points": n_road_ground,
+        "non_ground_blue_points": n_total - n_road_ground,
+        "ground_label": int(ground_label),
+        **ground_stats,
+    }
+    meta_path = output_dir / "lidar_topdown_metadata.json"
+    write_json(meta_path, meta)
+
+    print(
+        f"[OverlayPCD] {n_total:,} pts | CSF={ground_stats['csf_ground_points']:,}, "
+        f"RANSAC={ground_stats['ransac_ground_points']:,}, "
+        f"ground&IPM={n_road_ground:,} (green), rest={n_total - n_road_ground:,} (blue)"
+    )
+    print(f"[OverlayPCD] Saved 3D cloud: {output_pcd_path}")
+    print(f"[OverlayPCD] Saved 2D maps:  {lidar_map_path.name} & {overlay_path.name} ({lidar_grid.width_px}x{lidar_grid.height_px})")
+    return output_pcd_path, lidar_map_path, overlay_path, meta_path, meta
 
 
 def segment_and_stitch_pointclouds(

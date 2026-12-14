@@ -1,51 +1,84 @@
-"""CLI to render a top-down LiDAR map and overlay an aligned green IPM road map."""
+#!/usr/bin/env python3
+"""Overlay an IPM green road map onto a single .pcd file, segment ground via RANSAC + Inverted Cloth, and color green/blue."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
 
-from ipm_pipeline import build_lidar_and_overlay, load_fused_trajectory
-from ipm_pipeline.cli import (
-    add_common_io_args,
-    add_lidar_args,
-    add_sensor_rig_args,
-    resolve_rig_from_args,
-)
+from ipm_pipeline import overlay_ipm_on_pcd
+from ipm_pipeline.cli import add_csf_ransac_args
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    add_common_io_args(ap)
-    add_sensor_rig_args(ap)
-    add_lidar_args(ap)
-    ap.add_argument("--ipm-map", type=Path, default=None, help="Path to green IPM road map PNG (defaults to <output-dir>/ipm_road_map_green.png).")
-    ap.add_argument("--ipm-meta", type=Path, default=None, help="Path to IPM metadata JSON (defaults to <output-dir>/ipm_road_map_metadata.json).")
-    ap.add_argument("--no-dyn-attitude", action="store_true", help="Disable IMU roll/pitch compensation.")
+    ap.add_argument("--pcd", type=Path, required=True, help="Input single .pcd (or .ply) file in ENU coordinates.")
+    ap.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="Output folder where colored .pcd, top-down overlay PNGs, and metadata are saved.",
+    )
+    ap.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output point cloud path (.pcd or .ply; defaults to <output-dir>/lidar_ipm_overlay.pcd).",
+    )
+    ap.add_argument(
+        "--ipm-map",
+        type=Path,
+        default=None,
+        help="Path to green IPM road map PNG (defaults to <output-dir>/ipm_road_map_green.png).",
+    )
+    ap.add_argument(
+        "--ipm-meta",
+        type=Path,
+        default=None,
+        help="Path to IPM metadata JSON (defaults to <output-dir>/ipm_road_map_metadata.json).",
+    )
+    ap.add_argument("--lidar-resolution", type=float, default=0.05, help="Top-down LiDAR raster resolution (m/px).")
+    ap.add_argument(
+        "--road-alpha-threshold",
+        type=float,
+        default=0.5,
+        help="Green-channel alpha threshold (0..1) defining drivable area on the IPM map.",
+    )
+    ap.add_argument(
+        "--ground-label",
+        type=int,
+        default=1,
+        help="Semantic label written to green road-ground points (0 = blue non-ground/non-road).",
+    )
+    add_csf_ransac_args(ap)
     args = ap.parse_args()
 
-    data_dir = args.data_dir.expanduser().resolve()
+    if args.ground_label <= 0:
+        ap.error("--ground-label must be a positive integer.")
+
+    pcd_path = args.pcd.expanduser().resolve()
     out_dir = args.output_dir.expanduser().resolve()
     ipm_map = (args.ipm_map or (out_dir / "ipm_road_map_green.png")).expanduser().resolve()
     ipm_meta = (args.ipm_meta or (out_dir / "ipm_road_map_metadata.json")).expanduser().resolve()
+    output_pcd = args.output.expanduser().resolve() if args.output is not None else None
 
-    rig = resolve_rig_from_args(args, camera_names=(), require_lidar=True)
-    traj = load_fused_trajectory(data_dir, rig=rig)
-    lidar_dir = (args.lidar_dir.expanduser().resolve() if args.lidar_dir else (data_dir / "lidar"))
-
-    build_lidar_and_overlay(
-        lidar_dir=lidar_dir,
-        rig=rig,
-        traj=traj,
+    overlay_ipm_on_pcd(
+        pcd_path=pcd_path,
         ipm_map_path=ipm_map,
         ipm_meta_path=ipm_meta,
         output_dir=out_dir,
+        output_pcd_path=output_pcd,
         resolution=args.lidar_resolution,
-        min_range=args.min_range,
-        max_range=args.max_range,
-        stride=args.stride,
-        max_scans=args.max_scans,
-        use_dyn_attitude=not args.no_dyn_attitude,
+        road_alpha_threshold=args.road_alpha_threshold,
+        ground_label=args.ground_label,
+        cloth_resolution=args.cloth_resolution,
+        cloth_threshold=args.cloth_threshold,
+        cloth_iterations=args.cloth_iterations,
+        cloth_rigidness=args.cloth_rigidness,
+        ransac_tile_size=args.ransac_tile_size,
+        ransac_distance=args.ransac_distance,
+        ransac_iterations=args.ransac_iterations,
+        min_normal_z=args.min_normal_z,
     )
 
 

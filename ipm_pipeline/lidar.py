@@ -6,6 +6,7 @@ import math
 import shutil
 import subprocess
 import tempfile
+import warnings
 from pathlib import Path
 
 import cv2
@@ -434,3 +435,464 @@ def collapse_multiple_layers(
     out_lbl = np.concatenate((lbl_s[keep_verbatim], c_lbl)).astype(np.uint32, copy=False)
     out_rgb = np.vstack((rgb_s[keep_verbatim], c_rgb)).astype(np.uint8, copy=False)
     return out_xyz, out_int, out_lbl, out_rgb
+
+
+def inverted_cloth_simulation_ground(
+    xyz: np.ndarray,
+    *,
+    cloth_resolution: float = 0.5,
+    iterations: int = 200,
+    rigidness: int = 2,
+    gravity_step: float = 0.15,
+    stiffness: float = 0.8,
+    cloth_threshold: float = 0.18,
+    void_bridge_m: float = 2.5,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Detect ground points via Inverted Cloth Simulation Filter (Zhang et al. 2016)."""
+    n_pts = len(xyz)
+    if n_pts == 0:
+        return np.zeros(0, dtype=bool), np.zeros(0, dtype=np.float64), {"cloth_resolution_m": float(cloth_resolution), "iterations_run": 0}
+
+    from scipy.ndimage import distance_transform_edt  # type: ignore
+
+    x = xyz[:, 0].astype(np.float64, copy=False)
+    y = xyz[:, 1].astype(np.float64, copy=False)
+    z = xyz[:, 2].astype(np.float64, copy=False)
+
+    res = max(float(cloth_resolution), 0.05)
+    x_min, x_max = float(x.min()), float(x.max())
+    y_min, y_max = float(y.min()), float(y.max())
+    span_x = max(x_max - x_min, res)
+    span_y = max(y_max - y_min, res)
+
+    max_nodes = 2_000_000
+    n_cols = max(3, int(math.ceil(span_x / res)) + 1)
+    n_rows = max(3, int(math.ceil(span_y / res)) + 1)
+    if n_rows * n_cols > max_nodes:
+        res = math.sqrt((span_x * span_y) / float(max_nodes))
+        n_cols = max(3, int(math.ceil(span_x / res)) + 1)
+        n_rows = max(3, int(math.ceil(span_y / res)) + 1)
+
+    p_cols = np.clip(np.rint((x - x_min) / res).astype(np.int64), 0, n_cols - 1)
+    p_rows = np.clip(np.rint((y_max - y) / res).astype(np.int64), 0, n_rows - 1)
+
+    # Invert Z so lowest ground surface becomes highest surface when cloth falls from above
+    z_inv = -z
+    cell_max_zinv = np.full((n_rows, n_cols), -np.inf, dtype=np.float64)
+    np.maximum.at(cell_max_zinv, (p_rows, p_cols), z_inv)
+    has_surface = np.isfinite(cell_max_zinv)
+
+    # Suppress isolated below-ground outlier spikes without affecting valid terrain borders
+    padded_z = np.pad(np.where(has_surface, cell_max_zinv, np.nan), 1, mode="constant", constant_values=np.nan)
+    nb_stack = np.stack([
+        padded_z[:-2, :-2], padded_z[:-2, 1:-1], padded_z[:-2, 2:],
+        padded_z[1:-1, :-2],                      padded_z[1:-1, 2:],
+        padded_z[2:, :-2],  padded_z[2:, 1:-1],  padded_z[2:, 2:],
+    ], axis=0)
+    nb_count = np.sum(np.isfinite(nb_stack), axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        nb_med = np.nanmedian(nb_stack, axis=0)
+    spike = has_surface & (nb_count >= 3) & (cell_max_zinv > nb_med + 1.0)
+    if np.any(spike):
+        has_surface = has_surface & ~spike
+    if not np.any(has_surface):
+        has_surface = np.isfinite(cell_max_zinv)
+
+    dist_to_occ = distance_transform_edt(~has_surface) * res
+    sim_mask = dist_to_occ <= float(void_bridge_m)
+
+    z_inv_top = float(np.max(cell_max_zinv[has_surface])) + 0.5
+    H = np.full((n_rows, n_cols), z_inv_top, dtype=np.float64)
+    H[has_surface] = np.maximum(H[has_surface], cell_max_zinv[has_surface])
+
+    rigid = max(1, int(rigidness))
+    stiff = float(np.clip(stiffness, 0.1, 1.0))
+    grav = max(float(gravity_step), 0.01)
+
+    iters_run = 0
+    for it in range(max(1, int(iterations))):
+        iters_run = it + 1
+        H_prev = H.copy()
+
+        # Gravity moves cloth downward in inverted space (-z_inv = +z_world)
+        H[sim_mask] -= grav
+        pinned = has_surface & (H <= cell_max_zinv)
+        H[pinned] = cell_max_zinv[pinned]
+
+        # Symmetric Jacobi spring relaxation over 4-connected neighbors
+        for _ in range(rigid):
+            hp = np.pad(H, 1, mode="edge")
+            ap = np.pad(sim_mask | pinned, 1, mode="constant", constant_values=False)
+            pp = np.pad(pinned, 1, mode="constant", constant_values=False)
+
+            sum_force = np.zeros_like(H)
+            weight_sum = np.zeros_like(H)
+            for nb_h, nb_a, nb_p in (
+                (hp[:-2, 1:-1], ap[:-2, 1:-1], pp[:-2, 1:-1]),
+                (hp[2:, 1:-1], ap[2:, 1:-1], pp[2:, 1:-1]),
+                (hp[1:-1, :-2], ap[1:-1, :-2], pp[1:-1, :-2]),
+                (hp[1:-1, 2:], ap[1:-1, 2:], pp[1:-1, 2:]),
+            ):
+                active = nb_a
+                w = np.where(nb_p, 1.0, 0.5) * active
+                sum_force += w * (nb_h - H)
+                weight_sum += w
+
+            movable = sim_mask & ~pinned & (weight_sum > 0.0)
+            H[movable] += stiff * (sum_force[movable] / np.maximum(weight_sum[movable], 1e-9))
+            H[pinned] = cell_max_zinv[pinned]
+
+        if (it + 1) % 20 == 0:
+            if float(np.max(np.abs(H[sim_mask] - H_prev[sim_mask]))) < 1e-4:
+                break
+
+    cloth_z_grid = -H
+    if not np.all(sim_mask):
+        _, nearest = distance_transform_edt(~sim_mask, return_indices=True)
+        cloth_z_grid = cloth_z_grid[nearest[0], nearest[1]]
+
+    # Bilinear interpolation at exact LiDAR (x, y)
+    r_f = np.clip((y_max - y) / res, 0.0, float(n_rows - 1))
+    c_f = np.clip((x - x_min) / res, 0.0, float(n_cols - 1))
+    r0 = np.clip(np.floor(r_f).astype(np.int64), 0, n_rows - 2)
+    c0 = np.clip(np.floor(c_f).astype(np.int64), 0, n_cols - 2)
+    dr = r_f - r0
+    dc = c_f - c0
+
+    cloth_z = (
+        (1.0 - dr) * (1.0 - dc) * cloth_z_grid[r0, c0]
+        + (1.0 - dr) * dc * cloth_z_grid[r0, c0 + 1]
+        + dr * (1.0 - dc) * cloth_z_grid[r0 + 1, c0]
+        + dr * dc * cloth_z_grid[r0 + 1, c0 + 1]
+    )
+    is_ground = np.abs(z - cloth_z) <= float(cloth_threshold)
+    stats = {
+        "cloth_resolution_m": float(res),
+        "cloth_grid_shape": [int(n_rows), int(n_cols)],
+        "iterations_run": int(iters_run),
+        "csf_ground_points": int(is_ground.sum()),
+    }
+    return is_ground, cloth_z, stats
+
+
+def _fit_plane_ransac(
+    pts: np.ndarray,
+    *,
+    distance_threshold: float = 0.10,
+    num_iterations: int = 200,
+    min_normal_z: float = 0.85,
+    rng: np.random.Generator | None = None,
+    _descents_left: int = 2,
+) -> tuple[np.ndarray, float] | None:
+    """Fit ground-constrained plane n.x + d = 0 (||n||=1, n_z >= min_normal_z) via vectorized RANSAC + SVD."""
+    m = len(pts)
+    if m < 3:
+        return None
+    pts64 = np.asarray(pts, dtype=np.float64)
+
+    if rng is None:
+        rng = np.random.default_rng(42)
+
+    # Subsample scoring buffer if huge tile so evaluation stays sub-millisecond
+    if m > 12_000:
+        stride = max(1, m // 12_000)
+        score_pts = pts64[::stride]
+    else:
+        score_pts = pts64
+
+    best_n: np.ndarray | None = None
+    best_d = 0.0
+    best_score = -1.0
+
+    n_hyp = max(16, int(num_iterations))
+    i0 = rng.integers(0, m, size=n_hyp)
+    i1 = rng.integers(0, m, size=n_hyp)
+    i2 = rng.integers(0, m, size=n_hyp)
+
+    v1 = pts64[i1] - pts64[i0]
+    v2 = pts64[i2] - pts64[i0]
+    normals = np.cross(v1, v2)
+    norms = np.linalg.norm(normals, axis=1)
+    valid = norms > 1e-8
+    if np.any(valid):
+        normals = normals[valid] / norms[valid, None]
+        p0 = pts64[i0[valid]]
+        flip = normals[:, 2] < 0.0
+        if np.any(flip):
+            normals[flip] = -normals[flip]
+
+        horiz = normals[:, 2] >= float(min_normal_z)
+        if np.any(horiz):
+            normals = normals[horiz]
+            p0 = p0[horiz]
+            d_vals = -np.sum(normals * p0, axis=1)
+
+            # Ground-aware MSAC score: weight each inlier by (1 - (d/thr)^2) so tight planar surfaces
+            # beat thick oblique "bridge" planes spanning both road and sidewalk, while penalizing
+            # planes with a dense slab of ground points below them.
+            dists_signed = score_pts @ normals.T + d_vals[None, :]
+            abs_dists = np.abs(dists_signed)
+            thr = max(float(distance_threshold), 1e-3)
+            inlier_mask = abs_dists <= thr
+            inlier_weights = np.where(inlier_mask, 1.0 - (abs_dists / thr) ** 2, 0.0)
+            below_mask = dists_signed < -(1.25 * thr)
+            inlier_counts = np.sum(inlier_mask, axis=0).astype(np.float64)
+            weighted_inliers = np.sum(inlier_weights, axis=0)
+            below_counts = np.sum(below_mask, axis=0).astype(np.float64)
+            msac_score = weighted_inliers - 1.5 * below_counts
+
+            best_idx = int(np.argmax(msac_score))
+            if inlier_counts[best_idx] >= 3:
+                best_n = normals[best_idx]
+                best_d = float(d_vals[best_idx])
+                best_score = float(inlier_counts[best_idx])
+
+    # Fallback: PCA/SVD least-squares fit on candidates if sampling missed valid triplets
+    if best_n is None or best_score < 3:
+        mean = pts64.mean(axis=0)
+        centered = pts64 - mean
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+        n_pca = vt[-1]
+        if n_pca[2] < 0.0:
+            n_pca = -n_pca
+        if n_pca[2] < float(min_normal_z):
+            return None
+        best_n = n_pca
+        best_d = -float(np.dot(n_pca, mean))
+
+    # Refine final plane via SVD on all consensus inliers
+    inliers = np.abs(pts64 @ best_n + best_d) <= float(distance_threshold)
+    if int(inliers.sum()) >= 3:
+        in_pts = pts64[inliers]
+        mean = in_pts.mean(axis=0)
+        _, _, vt = np.linalg.svd(in_pts - mean, full_matrices=False)
+        n_ref = vt[-1]
+        if n_ref[2] < 0.0:
+            n_ref = -n_ref
+        if n_ref[2] >= float(min_normal_z):
+            best_n = n_ref
+            best_d = -float(np.dot(n_ref, mean))
+
+    # If a dense planar surface exists cleanly below this plane (e.g. a tile dominated by a raised
+    # sidewalk alongside the lower road), descend once into those lower points (hill slope removed).
+    if _descents_left > 0:
+        below_full = (pts64 @ best_n + best_d) < -(1.25 * float(distance_threshold))
+        min_support = max(20, int(0.12 * m))
+        if int(below_full.sum()) >= min_support:
+            lower = _fit_plane_ransac(
+                pts64[below_full],
+                distance_threshold=distance_threshold,
+                num_iterations=num_iterations,
+                min_normal_z=min_normal_z,
+                rng=rng,
+                _descents_left=_descents_left - 1,
+            )
+            if lower is not None:
+                ln, ld = lower
+                if int((np.abs(pts64 @ ln + ld) <= float(distance_threshold)).sum()) >= min_support:
+                    return ln, ld
+
+    return best_n, best_d
+
+
+def tiled_ransac_ground_plane(
+    xyz: np.ndarray,
+    candidate_mask: np.ndarray | None = None,
+    *,
+    tile_size: float = 18.0,
+    tile_pad: float = 9.0,
+    distance_threshold: float = 0.10,
+    num_iterations: int = 200,
+    min_normal_z: float = 0.85,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Fit overlapping local RANSAC ground planes across spatial tiles and return inliers & plane Z."""
+    n_pts = len(xyz)
+    if n_pts == 0:
+        return (
+            np.zeros(0, dtype=bool),
+            np.zeros(0, dtype=np.float64),
+            np.zeros(0, dtype=np.float64),
+            {"tiles_fitted": 0, "ransac_ground_points": 0},
+        )
+
+    pts64 = np.asarray(xyz, dtype=np.float64)
+    cand = candidate_mask if candidate_mask is not None else np.ones(n_pts, dtype=bool)
+    x_min, x_max = float(pts64[:, 0].min()), float(pts64[:, 0].max())
+    y_min, y_max = float(pts64[:, 1].min()), float(pts64[:, 1].max())
+    tsize = max(float(tile_size), 4.0)
+    tpad = max(float(tile_pad), 0.0)
+
+    rng = np.random.default_rng(42)
+    z_plane = pts64[:, 2].copy()
+    residual = np.full(n_pts, np.inf, dtype=np.float64)
+    valid_plane = np.zeros(n_pts, dtype=bool)
+
+    if (x_max - x_min) <= (tsize + tpad) and (y_max - y_min) <= (tsize + tpad):
+        plane = _fit_plane_ransac(
+            pts64[cand],
+            distance_threshold=distance_threshold,
+            num_iterations=num_iterations,
+            min_normal_z=min_normal_z,
+            rng=rng,
+        )
+        tiles_fitted = 0
+        if plane is not None:
+            n_vec, d_val = plane
+            residual = np.abs(pts64 @ n_vec + d_val)
+            z_plane = -(n_vec[0] * pts64[:, 0] + n_vec[1] * pts64[:, 1] + d_val) / n_vec[2]
+            valid_plane[:] = True
+            tiles_fitted = 1
+        is_ground = valid_plane & (residual <= float(distance_threshold))
+        return is_ground, z_plane, residual, {"tiles_fitted": tiles_fitted, "ransac_ground_points": int(is_ground.sum())}
+
+    nx = max(1, int(math.ceil((x_max - x_min) / tsize)))
+    ny = max(1, int(math.ceil((y_max - y_min) / tsize)))
+    ix = np.clip(np.floor((pts64[:, 0] - x_min) / tsize).astype(np.int64), 0, nx - 1)
+    iy = np.clip(np.floor((pts64[:, 1] - y_min) / tsize).astype(np.int64), 0, ny - 1)
+
+    bucket_id = ix * ny + iy
+    order = np.argsort(bucket_id, kind="mergesort")
+    sorted_bids = bucket_id[order]
+    uniq_bids, starts, counts = np.unique(sorted_bids, return_index=True, return_counts=True)
+    bucket_slices = {int(b): order[s : s + c] for b, s, c in zip(uniq_bids, starts, counts)}
+
+    cand_order = order[cand[order]]
+    cand_bids = bucket_id[cand_order]
+    u_cb, c_st, c_cnt = np.unique(cand_bids, return_index=True, return_counts=True)
+    cand_slices = {int(b): cand_order[s : s + c] for b, s, c in zip(u_cb, c_st, c_cnt)}
+
+    fitted_planes: dict[tuple[int, int], tuple[np.ndarray, float]] = {}
+    pad_cells = max(1, int(math.ceil(tpad / tsize)))
+
+    for bx in range(nx):
+        for by in range(ny):
+            bid = bx * ny + by
+            if bid not in bucket_slices:
+                continue
+            x0 = x_min + bx * tsize - tpad
+            x1 = x_min + (bx + 1) * tsize + tpad
+            y0 = y_min + by * tsize - tpad
+            y1 = y_min + (by + 1) * tsize + tpad
+
+            cand_chunks: list[np.ndarray] = []
+            for nb_x in range(max(0, bx - pad_cells), min(nx, bx + pad_cells + 1)):
+                for nb_y in range(max(0, by - pad_cells), min(ny, by + pad_cells + 1)):
+                    sub_idx = cand_slices.get(nb_x * ny + nb_y)
+                    if sub_idx is not None:
+                        cand_chunks.append(sub_idx)
+            if not cand_chunks:
+                continue
+            nbr_idx = np.concatenate(cand_chunks)
+            in_box = (
+                (pts64[nbr_idx, 0] >= x0)
+                & (pts64[nbr_idx, 0] <= x1)
+                & (pts64[nbr_idx, 1] >= y0)
+                & (pts64[nbr_idx, 1] <= y1)
+            )
+            box_idx = nbr_idx[in_box]
+            if len(box_idx) < 12:
+                continue
+
+            plane = _fit_plane_ransac(
+                pts64[box_idx],
+                distance_threshold=distance_threshold,
+                num_iterations=num_iterations,
+                min_normal_z=min_normal_z,
+                rng=rng,
+            )
+            if plane is not None:
+                fitted_planes[(bx, by)] = plane
+
+    # Fallback: borrow nearest fitted tile plane for sparse fringe buckets
+    fitted_keys = list(fitted_planes.keys())
+    for bid, pt_idx in bucket_slices.items():
+        bx, by = divmod(bid, ny)
+        plane = fitted_planes.get((bx, by))
+        if plane is None and fitted_keys:
+            nearest_key = min(fitted_keys, key=lambda k: (k[0] - bx) ** 2 + (k[1] - by) ** 2)
+            plane = fitted_planes[nearest_key]
+        if plane is None:
+            continue
+        n_vec, d_val = plane
+        p_b = pts64[pt_idx]
+        residual[pt_idx] = np.abs(p_b @ n_vec + d_val)
+        z_plane[pt_idx] = -(n_vec[0] * p_b[:, 0] + n_vec[1] * p_b[:, 1] + d_val) / n_vec[2]
+        valid_plane[pt_idx] = True
+
+    is_ground = valid_plane & (residual <= float(distance_threshold))
+    stats = {
+        "tiles_total": int(len(bucket_slices)),
+        "tiles_fitted": int(len(fitted_planes)),
+        "ransac_ground_points": int(is_ground.sum()),
+    }
+    return is_ground, z_plane, residual, stats
+
+
+def segment_ground_ransac_csf(
+    xyz: np.ndarray,
+    *,
+    cloth_resolution: float = 0.5,
+    cloth_threshold: float = 0.15,
+    cloth_rigidness: int = 3,
+    cloth_iterations: int = 200,
+    ransac_tile_size: float = 18.0,
+    ransac_distance: float = 0.06,
+    ransac_iterations: int = 250,
+    min_normal_z: float = 0.85,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Segment LiDAR ground points using Inverted Cloth Simulation followed by Tiled RANSAC plane fitting."""
+    is_csf, cloth_z, csf_stats = inverted_cloth_simulation_ground(
+        xyz,
+        cloth_resolution=cloth_resolution,
+        iterations=cloth_iterations,
+        rigidness=cloth_rigidness,
+        cloth_threshold=cloth_threshold,
+    )
+    is_ransac, plane_z, _, ransac_stats = tiled_ransac_ground_plane(
+        xyz,
+        candidate_mask=is_csf,
+        tile_size=ransac_tile_size,
+        distance_threshold=ransac_distance,
+        num_iterations=ransac_iterations,
+        min_normal_z=min_normal_z,
+    )
+
+    if ransac_stats["tiles_fitted"] > 0:
+        is_ground = is_csf & is_ransac
+        z_ref = plane_z
+    else:
+        is_ground = is_csf
+        z_ref = cloth_z
+
+    stats = {
+        **csf_stats,
+        **ransac_stats,
+        "combined_ground_points": int(is_ground.sum()),
+    }
+    return is_ground, z_ref, stats
+
+
+def colorize_ground_green_rest_blue(xyz: np.ndarray, is_ground_road: np.ndarray) -> np.ndarray:
+    """Color intersected road-ground points green (#22C55E) and non-ground/non-road points blue."""
+    n = len(xyz)
+    if n == 0:
+        return np.empty((0, 3), dtype=np.uint8)
+
+    z = xyz[:, 2].astype(np.float64, copy=False)
+    z_lo = float(np.percentile(z, 2.0))
+    z_hi = float(np.percentile(z, 98.0))
+    if z_hi - z_lo < 1e-3:
+        t = np.full(n, 0.45, dtype=np.float64)
+    else:
+        t = np.clip((z - z_lo) / (z_hi - z_lo), 0.0, 1.0)
+
+    # Dark blue at low elevation -> bright light blue at higher structures
+    rgb = np.empty((n, 3), dtype=np.uint8)
+    rgb[:, 0] = np.clip(np.rint(18.0 + 92.0 * t), 0, 255).astype(np.uint8)
+    rgb[:, 1] = np.clip(np.rint(55.0 + 140.0 * t), 0, 255).astype(np.uint8)
+    rgb[:, 2] = np.clip(np.rint(175.0 + 80.0 * t), 0, 255).astype(np.uint8)
+
+    if np.any(is_ground_road):
+        rgb[is_ground_road] = (34, 197, 94)
+    return rgb
