@@ -692,7 +692,7 @@ camera_matrix:
             res = subprocess.run(
                 [
                     sys.executable,
-                    str(REPO_ROOT / "clean_lidar_directory.py"),
+                    str(REPO_ROOT / "clean_lidar_data.py"),
                     "--lidar-dir", str(lidar_dir),
                     "--output", str(out_pcd),
                     "--voxel-size", "0.10",
@@ -713,6 +713,55 @@ camera_matrix:
             # Multi-layer ground (z < 1m) collapsed to significantly fewer points than 3 stacked layers
             road_pts = xyz[xyz[:, 2] < 1.0]
             self.assertLess(len(road_pts), 1200)
+
+    def test_clean_gps_altitude_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_csv = root / "gps.csv"
+            out_csv = root / "gps_cleaned.csv"
+            t0 = 1700000000.0
+            lat_strs, lon_strs, true_alts = [], [], []
+            with in_csv.open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["timestamp_ns", "latitude", "longitude", "altitude", "status"])
+                for i in range(300):
+                    t = t0 + i * 0.1
+                    lat_s = f"{13.100000000 + i * 1e-6:.9f}"
+                    lon_s = f"{77.500000000 + i * 1e-6:.9f}"
+                    true_alt = 817.0 + 0.02 * (i * 0.1)
+                    alt = true_alt
+                    if 40 <= i < 70:
+                        alt += 8.0
+                    elif 140 <= i < 200:
+                        alt += 12.0
+                    elif 240 <= i < 255:
+                        alt -= 5.0
+                    elif i == 275:
+                        alt += 9.0
+                    lat_strs.append(lat_s)
+                    lon_strs.append(lon_s)
+                    true_alts.append(true_alt)
+                    w.writerow([int(round(t * 1e9)), lat_s, lon_s, f"{alt:.4f}", "0"])
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "clean_gps_altitude.py"),
+                    "--input", str(in_csv),
+                    "--output", str(out_csv),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+            self.assertTrue(out_csv.is_file())
+            with out_csv.open(encoding="utf-8", newline="") as f:
+                rows = list(csv.reader(f))[1:]
+            self.assertEqual([r[1] for r in rows], lat_strs)
+            self.assertEqual([r[2] for r in rows], lon_strs)
+            cleaned_alts = np.array([float(r[3]) for r in rows])
+            self.assertLess(float(np.abs(cleaned_alts - np.array(true_alts)).max()), 0.05)
 
 
 if __name__ == "__main__":
