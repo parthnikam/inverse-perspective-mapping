@@ -34,6 +34,7 @@ from .io import (
 from .ipm import IPMGridAccumulator, camera_enu_position, project_frame_ipm, stylize_green_black
 from .lidar import (
     LidarGridAccumulator,
+    collapse_multiple_layers,
     colorize_ground_points,
     create_aligned_overlay,
     estimate_local_ground_z,
@@ -45,6 +46,7 @@ from .lidar import (
     render_lidar_topdown,
     statistical_outlier_removal,
     transform_scan_to_level,
+    voxel_downsample_cloud,
     voxel_downsample_labeled,
 )
 from .pipelines import (
@@ -95,6 +97,7 @@ __all__ = [
     "calibrate_camera_heights_from_lidar",
     "camera_enu_position",
     "camera_link_to_optical_rot",
+    "collapse_multiple_layers",
     "colorize_ground_points",
     "complementary_tilt_filter",
     "create_aligned_overlay",
@@ -130,6 +133,7 @@ __all__ = [
     "statistical_outlier_removal",
     "stylize_green_black",
     "transform_scan_to_level",
+    "voxel_downsample_cloud",
     "voxel_downsample_labeled",
     "wgs84_to_enu",
 ]

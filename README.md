@@ -119,8 +119,7 @@ python3 segment_lidar_ground_plane.py \
 | `--fx`, `--fy`, `--cx`, `--cy` | auto | Shared camera focal length and optical center overrides (pixels). |
 | `--left-fx/fy/cx/cy`, `--right-fx/fy/cx/cy` | auto | Per-camera focal length and optical center overrides (pixels). |
 | `--base-height` | auto | Height of `base_link` above ground in meters (used if not defined in URDF). |
-| `--cam-height` | from LiDAR/URDF | Override camera height above ground in meters (auto-refined from LiDAR when available). |
-| `--no-lidar-height` | off | Keep URDF camera height instead of refining it from LiDAR ground height. |
+| `--cam-height` | from URDF (or `0.72`) | Override camera height above ground in meters. |
 | `--cam-pitch`, `--cam-yaw`, `--cam-roll` | `0.0` | Extra camera angle adjustments in degrees (pitch down, yaw left, roll). |
 | `--no-dyn-attitude` | off | Turn off IMU tilt (roll/pitch) stabilization. |
 
@@ -130,11 +129,9 @@ python3 segment_lidar_ground_plane.py \
 | `--resolution` | `0.05` | Map pixel size in meters (e.g. `0.05` = 5 cm per pixel). |
 | `--fwd-min`, `--fwd-max` | `1.8`, `13.5` | Closest and farthest forward distance from the camera to project onto the map (meters). |
 | `--lat` | `11.0` | Side-to-side half-width of the projected area per frame (meters). |
-| `--prob-threshold` | `0.50` | Minimum weighted road score (`0` to `1`) for a cell to count as road. |
+| `--prob-threshold` | `0.40` | Minimum weighted road score (`0` to `1`) for a cell to count as road. |
 | `--min-mask-frac` | `0.12` | Skip frames where less than this fraction of the mask is road (filters blank/bad masks). |
-| `--close-m` | `0.25` | Size in meters of the small gap-filling filter applied to the final road mask. |
-| `--edge-sigma` | `0.0` | Optional edge blur in pixels (`0.0` keeps crisp road edges). |
-| `--max-gsd` | `0.25` | Maximum ground meters per camera pixel allowed (`0` disables); cuts off far grazing rays that cause spikes. |
+| `--close-m` | `2.0` | Size in meters of the gap-filling filter applied to the final road mask. |
 | `--max-frames` | all | Maximum number of mask frames to process per camera. |
 
 ### LiDAR & 3D Segmentation Settings
@@ -147,14 +144,10 @@ python3 segment_lidar_ground_plane.py \
 | `--ipm-map` | `<output-dir>/ipm_road_map_green.png` | Road map image to overlay or use for segmentation. |
 | `--ipm-meta` | `<output-dir>/ipm_road_map_metadata.json` | Metadata JSON matching `--ipm-map`. |
 | `--output` | `<output-dir>/segmented_stitched_lidar.pcd` | Output path for the stitched 3D point cloud (`.pcd` or `.ply`). |
-| `--raw-ground-output` | `<output-dir>/ground_plane_raw.pcd` | Output path for segmented ground-plane points before outlier removal. |
-| `--ground-only-output` | `<output-dir>/ground_plane_cleaned.pcd` | Output path for segmented ground-plane points after Statistical Outlier Removal (SOR). |
+| `--ground-only-output` | off | Optional `.pcd`/`.ply` path to save only the labeled road points. |
 | `--save-per-scan-dir` | off | Optional folder to save each segmented scan individually. |
-| `--z-min`, `--z-max` | `-0.5`, none | Keep LiDAR points within this height range relative to the local ground (`--z-max` defaults to no limit so full building heights are kept). |
-| `--ground-z-min`, `--ground-z-max` (`--max-ground-height`) | `-0.5`, `0.12` | Height band around the local ground counted as ground plane (ignores sidewalks and buildings above `ground-z-max`). |
-| `--sor-mean-k` | `50` | Number of neighbors used by Statistical Outlier Removal (SOR) on ground-plane points. |
-| `--sor-std-mul` | `1.0` | Standard deviation threshold multiplier for Statistical Outlier Removal. |
-| `--no-sor` | off | Skip Statistical Outlier Removal on ground-plane points. |
+| `--z-min`, `--z-max` | `-0.5`, `8.0` | Keep LiDAR points within this height range relative to the local ground (meters). |
+| `--ground-z-min`, `--ground-z-max` | `-0.5`, `0.30` | Height band around the local ground counted as ground plane (meters). |
 | `--road-alpha-threshold` | `0.5` | Green brightness cutoff (`0` to `1`) on the road map to count as drivable road. |
 | `--ground-label` | `1` | Integer label written to drivable road points (`0` is non-road). |
 | `--voxel-size` | `0.0` | Downsample voxel size in meters for the stitched cloud (`0` keeps all points). |
@@ -169,9 +162,7 @@ Saved inside `--output-dir`:
 - `lidar_topdown_map.png` — Top-down LiDAR intensity/height map.
 - `lidar_ipm_overlay.png` — LiDAR map with the green road map overlaid on top.
 - `lidar_topdown_metadata.json` — LiDAR map bounds, scan counts, and resolution.
-- `ground_plane_raw.pcd` — Segmented ground-plane points before Statistical Outlier Removal.
-- `ground_plane_cleaned.pcd` — Ground-plane points after Statistical Outlier Removal.
-- `segmented_stitched_lidar.pcd` — Combined 3D point cloud containing full-height buildings/objects plus the cleaned ground-plane points.
+- `segmented_stitched_lidar.pcd` — Combined 3D point cloud with labeled road points (when running `segment_lidar_ground_plane.py`).
 - `segmented_stitched_lidar_metadata.json` — Point counts and settings used for the stitched cloud.
 
 ---
@@ -181,7 +172,6 @@ Saved inside `--output-dir`:
 - Python 3.10+
 - `numpy`
 - `opencv-python` (`cv2`)
-- `scipy` (for fast Statistical Outlier Removal; falls back to `pcl_outlier_removal` from `pcl-tools` if unavailable)
 
 Run the test suite:
 ```bash

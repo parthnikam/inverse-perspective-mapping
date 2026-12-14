@@ -22,10 +22,12 @@ from ipm_pipeline import (
     GPSData,
     IMUData,
     IPMGridAccumulator,
+    PointCloudStreamWriter,
     Transform3D,
     URDFTree,
     build_camera_config,
     build_sensor_rig_from_urdf,
+    collapse_multiple_layers,
     load_labeled_pointcloud,
     load_pcd_xyzi,
     resolve_camera_intrinsics,
@@ -616,6 +618,101 @@ camera_matrix:
             self.assertLessEqual(float(gp_pts[:, 2].max()), 0.1201)
             self.assertEqual(len(gp_pts), len(g_xyz))
             self.assertTrue(np.all(g_lbl == 1))
+
+    def test_overlay_masks_on_images_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            masks_dir = root / "masks"
+            orig_dir = root / "original"
+            out_dir = root / "out"
+            masks_dir.mkdir()
+            orig_dir.mkdir()
+
+            orig_img = np.full((120, 160, 3), 40, dtype=np.uint8)
+            cv2.imwrite(str(orig_dir / "000001_1700000000.jpg"), orig_img)
+            cv2.imwrite(str(orig_dir / "000002_1700000001.png"), orig_img)
+
+            mask = np.zeros((60, 80), dtype=np.uint8)
+            mask[20:40, 20:60] = 255
+            cv2.imwrite(str(masks_dir / "000001_1700000000.png"), mask)
+            cv2.imwrite(str(masks_dir / "000002_1700000001_mask.png"), mask)
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "overlay_masks_on_images.py"),
+                    "--masks", str(masks_dir),
+                    "--original", str(orig_dir),
+                    "--output", str(out_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+            out1 = cv2.imread(str(out_dir / "000001_1700000000.jpg"))
+            out2 = cv2.imread(str(out_dir / "000002_1700000001.png"))
+            self.assertIsNotNone(out1)
+            self.assertIsNotNone(out2)
+            self.assertEqual(out1.shape, orig_img.shape)
+            # Center pixel in masked region should have green channel boosted
+            self.assertGreater(int(out1[60, 80, 1]), int(out1[60, 80, 2]))
+            # Unmasked corner should remain unchanged
+            self.assertTrue(np.array_equal(out2[5, 5], [40, 40, 40]))
+
+    def test_clean_lidar_directory_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lidar_dir = root / "scans"
+            lidar_dir.mkdir()
+            out_pcd = root / "cleaned_single.pcd"
+
+            # Create 3 overlapping scans with:
+            # - bunched ground points + 3 stacked ground layers (z=0.0, 0.06, 0.14)
+            # - a 15m tall vertical building wall at y=4.0 (must NOT be collapsed)
+            # - distant floating outlier points
+            gx, gy = np.meshgrid(np.linspace(0.0, 4.0, 41), np.linspace(-1.5, 1.5, 31))
+            wx, wz = np.meshgrid(np.linspace(0.0, 4.0, 21), np.linspace(0.2, 15.0, 40))
+            wall_xyz = np.column_stack((wx.ravel(), np.full(wx.size, 4.0), wz.ravel()))
+
+            for idx, z_layer in enumerate((0.0, 0.06, 0.14)):
+                road_xyz = np.column_stack((gx.ravel(), gy.ravel(), np.full(gx.size, z_layer)))
+                # Add bunched duplicates inside the first scan
+                if idx == 0:
+                    bunched = road_xyz[:200] + np.array([0.005, 0.005, 0.002])
+                    scan_xyz = np.vstack((road_xyz, bunched, wall_xyz, [[50.0, 50.0, 3.0]])).astype(np.float32)
+                else:
+                    scan_xyz = np.vstack((road_xyz, wall_xyz)).astype(np.float32)
+                inten = np.full(len(scan_xyz), 30.0, dtype=np.float32)
+                lbl = np.zeros(len(scan_xyz), dtype=np.uint32)
+                rgb = np.full((len(scan_xyz), 3), 255, dtype=np.uint8)
+                with PointCloudStreamWriter(lidar_dir / f"scan_{idx:03d}.pcd") as sw:
+                    sw.write_chunk(scan_xyz, inten, lbl, rgb)
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "clean_lidar_directory.py"),
+                    "--lidar-dir", str(lidar_dir),
+                    "--output", str(out_pcd),
+                    "--voxel-size", "0.10",
+                    "--sor-mean-k", "20",
+                    "--sor-std-mul", "1.0",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+            self.assertTrue(out_pcd.is_file())
+            xyz, _, _, _ = load_labeled_pointcloud(out_pcd)
+            # Outlier at (50, 50, 3) removed
+            self.assertLess(float(xyz[:, 0].max()), 10.0)
+            # Tall building wall (z=15m) preserved
+            self.assertGreater(float(xyz[:, 2].max()), 14.0)
+            # Multi-layer ground (z < 1m) collapsed to significantly fewer points than 3 stacked layers
+            road_pts = xyz[xyz[:, 2] < 1.0]
+            self.assertLess(len(road_pts), 1200)
 
 
 if __name__ == "__main__":

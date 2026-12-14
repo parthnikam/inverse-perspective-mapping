@@ -347,3 +347,90 @@ def statistical_outlier_removal(
             mask = np.zeros(n_pts, dtype=bool)
             mask[kept_idx] = True
             return mask
+
+
+def voxel_downsample_cloud(
+    xyz: np.ndarray,
+    intensity: np.ndarray,
+    labels: np.ndarray,
+    rgb: np.ndarray,
+    voxel_size: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Downsample point cloud by spatial voxel while preserving intensity, labels, and RGB colors."""
+    if len(xyz) == 0 or voxel_size <= 0.0:
+        return xyz, intensity, labels, rgb
+
+    voxel_idx = np.floor(xyz / voxel_size).astype(np.int64)
+    keys = np.ascontiguousarray(voxel_idx).view(
+        np.dtype((np.void, voxel_idx.dtype.itemsize * 3))
+    ).ravel()
+    _, first_idx, inv, counts = np.unique(keys, return_index=True, return_inverse=True, return_counts=True)
+
+    counts_f = counts.astype(np.float64)
+    vx = (np.bincount(inv, weights=xyz[:, 0]) / counts_f).astype(np.float32)
+    vy = (np.bincount(inv, weights=xyz[:, 1]) / counts_f).astype(np.float32)
+    vz = (np.bincount(inv, weights=xyz[:, 2]) / counts_f).astype(np.float32)
+    v_xyz = np.column_stack((vx, vy, vz))
+    v_int = (np.bincount(inv, weights=intensity) / counts_f).astype(np.float32)
+    v_labels = labels[first_idx].astype(np.uint32, copy=False)
+    v_r = np.rint(np.bincount(inv, weights=rgb[:, 0]) / counts_f).clip(0, 255).astype(np.uint8)
+    v_g = np.rint(np.bincount(inv, weights=rgb[:, 1]) / counts_f).clip(0, 255).astype(np.uint8)
+    v_b = np.rint(np.bincount(inv, weights=rgb[:, 2]) / counts_f).clip(0, 255).astype(np.uint8)
+    v_rgb = np.column_stack((v_r, v_g, v_b))
+    return v_xyz, v_int, v_labels, v_rgb
+
+
+def collapse_multiple_layers(
+    xyz: np.ndarray,
+    intensity: np.ndarray,
+    labels: np.ndarray,
+    rgb: np.ndarray,
+    *,
+    xy_cell_size: float = 0.15,
+    layer_gap: float = 0.25,
+    max_layer_thickness: float = 0.40,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Collapse stacked horizontal point layers (e.g. doubled ground sheets) while keeping tall structures intact."""
+    if len(xyz) <= 1 or xy_cell_size <= 0.0:
+        return xyz, intensity, labels, rgb
+
+    ix = np.floor(xyz[:, 0] / xy_cell_size).astype(np.int64)
+    iy = np.floor(xyz[:, 1] / xy_cell_size).astype(np.int64)
+    order = np.lexsort((xyz[:, 2], iy, ix))
+
+    xyz_s = xyz[order]
+    int_s = intensity[order]
+    lbl_s = labels[order]
+    rgb_s = rgb[order]
+    ix_s, iy_s = ix[order], iy[order]
+
+    same_cell = (ix_s[1:] == ix_s[:-1]) & (iy_s[1:] == iy_s[:-1])
+    dz = xyz_s[1:, 2] - xyz_s[:-1, 2]
+    new_cluster = np.empty(len(xyz_s), dtype=bool)
+    new_cluster[0] = True
+    new_cluster[1:] = (~same_cell) | (dz > layer_gap)
+
+    starts = np.flatnonzero(new_cluster)
+    counts = np.diff(np.append(starts, len(xyz_s)))
+    z_min = np.minimum.reduceat(xyz_s[:, 2], starts)
+    z_max = np.maximum.reduceat(xyz_s[:, 2], starts)
+    thin = (counts > 1) & ((z_max - z_min) <= max_layer_thickness)
+
+    if not np.any(thin):
+        return xyz, intensity, labels, rgb
+
+    cluster_ids = np.cumsum(new_cluster) - 1
+    keep_verbatim = ~thin[cluster_ids]
+
+    counts_thin = counts[thin].astype(np.float64)
+    c_xyz = (np.add.reduceat(xyz_s.astype(np.float64), starts, axis=0)[thin] / counts_thin[:, None]).astype(np.float32)
+    c_int = (np.add.reduceat(int_s.astype(np.float64), starts)[thin] / counts_thin).astype(np.float32)
+    mid_idx = starts[thin] + (counts[thin] // 2)
+    c_lbl = lbl_s[mid_idx]
+    c_rgb = rgb_s[mid_idx]
+
+    out_xyz = np.vstack((xyz_s[keep_verbatim], c_xyz)).astype(np.float32, copy=False)
+    out_int = np.concatenate((int_s[keep_verbatim], c_int)).astype(np.float32, copy=False)
+    out_lbl = np.concatenate((lbl_s[keep_verbatim], c_lbl)).astype(np.uint32, copy=False)
+    out_rgb = np.vstack((rgb_s[keep_verbatim], c_rgb)).astype(np.uint8, copy=False)
+    return out_xyz, out_int, out_lbl, out_rgb
