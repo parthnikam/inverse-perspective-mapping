@@ -21,9 +21,12 @@ from ipm_pipeline import (
     URDFTree,
     build_camera_config,
     build_sensor_rig_from_urdf,
+    clean_road_map_uniform_width,
     load_pcd_xyzi,
     resolve_camera_intrinsics,
     rot_z,
+    uniform_width_road_mask,
+    zhang_suen_thinning,
 )
 from ipm_pipeline.io.calibration import _extract_intrinsics_from_dict, _parse_yaml_fallback
 
@@ -335,14 +338,20 @@ camera_matrix:
             self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
 
             ipm_png = out_dir / "ipm_road_map_green.png"
+            cleaned_png = out_dir / "cleaned_map.png"
             ipm_meta = out_dir / "ipm_road_map_metadata.json"
             lidar_png = out_dir / "lidar_topdown_map.png"
             overlay_png = out_dir / "lidar_ipm_overlay.png"
             lidar_meta = out_dir / "lidar_topdown_metadata.json"
-            for p in (ipm_png, ipm_meta, lidar_png, overlay_png, lidar_meta, out_dir / "debug" / "ipm_green_with_track.png"):
+            for p in (ipm_png, cleaned_png, ipm_meta, lidar_png, overlay_png, lidar_meta, out_dir / "debug" / "ipm_green_with_track.png"):
                 self.assertTrue(p.is_file(), f"Missing expected output: {p}")
 
+            self.assertEqual(cv2.imread(str(cleaned_png)).shape, cv2.imread(str(ipm_png)).shape)
+
             meta = json.loads(ipm_meta.read_text(encoding="utf-8"))
+            self.assertEqual(Path(meta["cleaned_map"]), cleaned_png)
+            self.assertGreater(meta["average_road_width_m"], 0.0)
+            self.assertGreater(meta["average_road_width_px"], 0.0)
             self.assertIn("left", meta["cameras"])
             self.assertIn("right", meta["cameras"])
             self.assertGreater(meta["cameras"]["left"]["frames_used"], 0)
@@ -384,6 +393,7 @@ camera_matrix:
             )
             self.assertEqual(b_res.returncode, 0, msg=b_res.stdout + "\n" + b_res.stderr)
             self.assertTrue((standalone_out / "ipm_road_map_green.png").is_file())
+            self.assertTrue((standalone_out / "cleaned_map.png").is_file())
 
             l_res = subprocess.run(
                 [
@@ -435,6 +445,29 @@ camera_matrix:
             self.assertEqual(loaded.dtype, np.float32)
             self.assertTrue(np.allclose(loaded[:, 0], [1.0, 2.0, 3.0, 4.0, 5.0]))
             self.assertTrue(np.allclose(loaded[:, 3], [10.0, 20.0, 30.0, 40.0, 50.0]))
+
+    def test_clean_road_map_uniform_width(self) -> None:
+        mask = np.zeros((300, 400), dtype=np.uint8)
+        for t in np.linspace(0.0, 1.0, 250):
+            x = int(50 + 300 * t)
+            y = int(150 + 40 * math.sin(2.0 * math.pi * t))
+            r = int(15 + 10 * math.sin(3.0 * math.pi * t))
+            cv2.circle(mask, (x, y), r, 255, -1)
+
+        uniform_mask, avg_w = uniform_width_road_mask(mask)
+        self.assertGreater(avg_w, 20.0)
+        self.assertLess(avg_w, 45.0)
+        skel_out = zhang_suen_thinning(uniform_mask)
+        dist_out = cv2.distanceTransform((uniform_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+        widths_out = 2.0 * dist_out[skel_out > 0]
+        self.assertAlmostEqual(float(widths_out.mean()), avg_w, delta=2.0)
+        self.assertLess(float(widths_out.std()), 2.5)
+
+        green_bgr = np.zeros((300, 400, 3), dtype=np.uint8)
+        green_bgr[mask > 0] = (94, 197, 34)
+        cleaned_bgr, avg_w_bgr = clean_road_map_uniform_width(green_bgr, edge_sigma_px=0.0)
+        self.assertEqual(cleaned_bgr.shape, green_bgr.shape)
+        self.assertAlmostEqual(avg_w_bgr, avg_w, delta=0.5)
 
 
 if __name__ == "__main__":

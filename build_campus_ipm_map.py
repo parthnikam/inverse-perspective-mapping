@@ -23,6 +23,7 @@ def main() -> None:
     add_sensor_rig_args(ap)
     add_ipm_args(ap)
     ap.add_argument("--output-name", default="ipm_road_map_green.png", help="Output green map filename.")
+    ap.add_argument("--cleaned-name", default="cleaned_map.png", help="Output uniform-width cleaned map filename.")
     ap.add_argument("--debug-dir", type=Path, default=None, help="Optional directory for probability/track debug PNGs.")
     ap.add_argument("--no-dyn-attitude", action="store_true", help="Disable IMU roll/pitch compensation.")
     args = ap.parse_args()
@@ -54,6 +55,7 @@ def main() -> None:
         traj=traj,
         output_dir=out_dir,
         output_name=args.output_name,
+        cleaned_name=args.cleaned_name,
         resolution=args.resolution,
         fwd_min=args.fwd_min,
         fwd_max=args.fwd_max,

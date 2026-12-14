@@ -25,6 +25,7 @@ def main() -> None:
     add_ipm_args(ap)
     add_lidar_args(ap)
     ap.add_argument("--output-name", default="ipm_road_map_green.png", help="Filename for the green IPM road map.")
+    ap.add_argument("--cleaned-name", default="cleaned_map.png", help="Filename for the uniform-width cleaned road map.")
     ap.add_argument("--debug-dir", type=Path, default=None, help="Optional directory for IPM probability/track debug PNGs.")
     ap.add_argument("--no-dyn-attitude", action="store_true", help="Disable IMU roll/pitch compensation.")
     ap.add_argument("--skip-lidar", action="store_true", help="Only build the green IPM road map.")
@@ -57,6 +58,7 @@ def main() -> None:
         traj=traj,
         output_dir=out_dir,
         output_name=args.output_name,
+        cleaned_name=args.cleaned_name,
         resolution=args.resolution,
         fwd_min=args.fwd_min,
         fwd_max=args.fwd_max,

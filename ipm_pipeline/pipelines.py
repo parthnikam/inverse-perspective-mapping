@@ -26,7 +26,7 @@ from .io import (
     write_image,
     write_json,
 )
-from .ipm import IPMGridAccumulator, stylize_green_black
+from .ipm import IPMGridAccumulator, clean_road_map_uniform_width, stylize_green_black
 from .lidar import (
     LidarGridAccumulator,
     colorize_ground_points,
@@ -107,6 +107,7 @@ def build_ipm_road_map(
     output_dir: Path,
     *,
     output_name: str = "ipm_road_map_green.png",
+    cleaned_name: str = "cleaned_map.png",
     meta_name: str = "ipm_road_map_metadata.json",
     resolution: float = 0.05,
     fwd_min: float = 1.8,
@@ -214,6 +215,11 @@ def build_ipm_road_map(
     out_path = output_dir / output_name
     write_image(out_path, green_map)
 
+    cleaned_map, avg_width_px = clean_road_map_uniform_width(green_map)
+    cleaned_path = output_dir / cleaned_name
+    write_image(cleaned_path, cleaned_map)
+    avg_width_m = avg_width_px * resolution
+
     grid_spec = acc.grid_spec_for_crop(
         r0=r0,
         c0=c0,
@@ -224,6 +230,9 @@ def build_ipm_road_map(
 
     meta = {
         "output_image": str(out_path),
+        "cleaned_map": str(cleaned_path),
+        "average_road_width_m": round(avg_width_m, 4),
+        "average_road_width_px": round(avg_width_px, 2),
         "width_px": grid_spec.width_px,
         "height_px": grid_spec.height_px,
         "resolution_m_per_px": grid_spec.resolution_m_per_px,
@@ -257,6 +266,10 @@ def build_ipm_road_map(
     print(
         f"[IPM] Done: {total_used}/{total_frames} frames across {len(cameras)} camera(s) "
         f"-> {out_path} ({grid_spec.width_px}x{grid_spec.height_px})"
+    )
+    print(
+        f"[IPM] Cleaned uniform-width map (avg width={avg_width_m:.2f} m / {avg_width_px:.1f} px) "
+        f"-> {cleaned_path}"
     )
     return out_path, meta_path, meta
 

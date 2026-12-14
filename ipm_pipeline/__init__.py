@@ -30,7 +30,15 @@ from .io import (
     parse_timestamp_s,
     resolve_camera_intrinsics,
 )
-from .ipm import IPMGridAccumulator, camera_enu_position, project_frame_ipm, stylize_green_black
+from .ipm import (
+    IPMGridAccumulator,
+    camera_enu_position,
+    clean_road_map_uniform_width,
+    project_frame_ipm,
+    stylize_green_black,
+    uniform_width_road_mask,
+    zhang_suen_thinning,
+)
 from .lidar import (
     LidarGridAccumulator,
     colorize_ground_points,
@@ -90,6 +98,7 @@ __all__ = [
     "build_sensor_rig_from_urdf",
     "camera_enu_position",
     "camera_link_to_optical_rot",
+    "clean_road_map_uniform_width",
     "colorize_ground_points",
     "complementary_tilt_filter",
     "create_aligned_overlay",
@@ -122,6 +131,8 @@ __all__ = [
     "segment_and_stitch_pointclouds",
     "stylize_green_black",
     "transform_scan_to_level",
+    "uniform_width_road_mask",
     "voxel_downsample_labeled",
     "wgs84_to_enu",
+    "zhang_suen_thinning",
 ]

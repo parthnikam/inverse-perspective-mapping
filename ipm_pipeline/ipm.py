@@ -190,13 +190,104 @@ def stylize_green_black(
         cleaned, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_k, open_k))
     )
 
+    return _render_green_black(cleaned, edge_sigma_px=edge_sigma_px, green_rgb=green_rgb)
+
+
+def _render_green_black(
+    cleaned_u8: np.ndarray,
+    edge_sigma_px: float = 4.0,
+    green_rgb: tuple[int, int, int] = (34, 197, 94),
+) -> np.ndarray:
+    """Apply optional edge anti-aliasing and render a binary mask as green-on-black BGR."""
     if edge_sigma_px > 0:
-        alpha = cv2.GaussianBlur(cleaned, (0, 0), edge_sigma_px, borderType=cv2.BORDER_REPLICATE)
+        alpha = cv2.GaussianBlur(cleaned_u8, (0, 0), edge_sigma_px, borderType=cv2.BORDER_REPLICATE)
         alpha_f = np.clip((alpha.astype(np.float32) - 95.0) / (165.0 - 95.0), 0.0, 1.0)
     else:
-        alpha_f = (cleaned > 127).astype(np.float32)
+        alpha_f = (cleaned_u8 > 127).astype(np.float32)
 
-    out_bgr = np.zeros((cleaned.shape[0], cleaned.shape[1], 3), dtype=np.uint8)
+    out_bgr = np.zeros((cleaned_u8.shape[0], cleaned_u8.shape[1], 3), dtype=np.uint8)
     green_bgr = np.array([green_rgb[2], green_rgb[1], green_rgb[0]], dtype=np.float32)
     out_bgr[:, :, :] = np.rint(alpha_f[:, :, None] * green_bgr[None, None, :]).astype(np.uint8)
     return out_bgr
+
+
+def zhang_suen_thinning(binary_u8: np.ndarray) -> np.ndarray:
+    """Compute a 1-pixel-wide 8-connected morphological skeleton via vectorized Zhang-Suen thinning."""
+    img = (binary_u8 > 0).astype(np.uint8)
+    nz_r, nz_c = np.nonzero(img)
+    if len(nz_r) == 0:
+        return img
+
+    r0 = max(0, int(nz_r.min()) - 1)
+    r1 = min(img.shape[0], int(nz_r.max()) + 2)
+    c0 = max(0, int(nz_c.min()) - 1)
+    c1 = min(img.shape[1], int(nz_c.max()) + 2)
+    sub = np.pad(img[r0:r1, c0:c1], 1, mode="constant", constant_values=0)
+
+    def _thin_step(m: np.ndarray, step_num: int) -> np.ndarray:
+        p2, p3, p4 = m[:-2, 1:-1], m[:-2, 2:], m[1:-1, 2:]
+        p5, p6, p7 = m[2:, 2:], m[2:, 1:-1], m[2:, :-2]
+        p8, p9 = m[1:-1, :-2], m[:-2, :-2]
+        center = m[1:-1, 1:-1]
+        nb = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
+        trans = (
+            ((p2 == 0) & (p3 == 1)).astype(np.uint8)
+            + ((p3 == 0) & (p4 == 1)).astype(np.uint8)
+            + ((p4 == 0) & (p5 == 1)).astype(np.uint8)
+            + ((p5 == 0) & (p6 == 1)).astype(np.uint8)
+            + ((p6 == 0) & (p7 == 1)).astype(np.uint8)
+            + ((p7 == 0) & (p8 == 1)).astype(np.uint8)
+            + ((p8 == 0) & (p9 == 1)).astype(np.uint8)
+            + ((p9 == 0) & (p2 == 1)).astype(np.uint8)
+        )
+        if step_num == 0:
+            cond = (p2 * p4 * p6 == 0) & (p4 * p6 * p8 == 0)
+        else:
+            cond = (p2 * p4 * p8 == 0) & (p2 * p6 * p8 == 0)
+        return (center == 1) & (nb >= 2) & (nb <= 6) & (trans == 1) & cond
+
+    while True:
+        changed = False
+        for step_num in (0, 1):
+            rm = _thin_step(sub, step_num)
+            if np.any(rm):
+                sub[1:-1, 1:-1][rm] = 0
+                changed = True
+        if not changed:
+            break
+
+    out = np.zeros_like(img)
+    out[r0:r1, c0:c1] = sub[1:-1, 1:-1]
+    return out
+
+
+def uniform_width_road_mask(road_mask_u8: np.ndarray) -> tuple[np.ndarray, float]:
+    """Measure average road width along its skeleton and reconstruct a constant-width binary mask."""
+    binary = (road_mask_u8 > 0).astype(np.uint8)
+    if not np.any(binary):
+        return np.zeros_like(road_mask_u8, dtype=np.uint8), 0.0
+
+    skel = zhang_suen_thinning(binary)
+    if not np.any(skel):
+        return (binary * 255).astype(np.uint8), 0.0
+
+    dist_to_edge = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
+    avg_width_px = float(2.0 * np.mean(dist_to_edge[skel > 0]))
+    dist_to_skel = cv2.distanceTransform((skel == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    uniform_mask = np.where(dist_to_skel <= (0.5 * avg_width_px), np.uint8(255), np.uint8(0))
+    return uniform_mask, avg_width_px
+
+
+def clean_road_map_uniform_width(
+    green_map_bgr: np.ndarray,
+    *,
+    edge_sigma_px: float = 4.0,
+    green_rgb: tuple[int, int, int] = (34, 197, 94),
+    road_alpha_threshold: float = 0.5,
+) -> tuple[np.ndarray, float]:
+    """Create a cleaned green-on-black road map with uniform width equal to the segmented road's average width."""
+    alpha = np.clip(green_map_bgr[:, :, 1].astype(np.float32) / float(green_rgb[1]), 0.0, 1.0)
+    road_mask = (alpha >= road_alpha_threshold).astype(np.uint8) * 255
+    uniform_mask, avg_width_px = uniform_width_road_mask(road_mask)
+    cleaned_bgr = _render_green_black(uniform_mask, edge_sigma_px=edge_sigma_px, green_rgb=green_rgb)
+    return cleaned_bgr, avg_width_px
