@@ -791,6 +791,21 @@ camera_matrix:
         self.assertFalse(bool(is_ground[-1]))
         self.assertGreater(stats["tiles_fitted"], 0)
 
+    def test_csf_ignores_subground_reflections_without_road_holes(self) -> None:
+        rng = np.random.default_rng(19)
+        rx, ry = np.meshgrid(np.linspace(0.0, 24.0, 49), np.linspace(-5.0, 5.0, 21))
+        rx, ry = rx.ravel(), ry.ravel()
+        rz = 0.02 * rx + rng.normal(0.0, 0.01, size=len(rx))
+        # Inject clustered sub-ground multi-path reflections (-0.25 to -0.65 m below asphalt)
+        noise_x = rng.uniform(2.0, 22.0, 120)
+        noise_y = rng.uniform(-4.0, 4.0, 120)
+        noise_z = 0.02 * noise_x - rng.uniform(0.25, 0.65, 120)
+        pts = np.vstack([np.column_stack([rx, ry, rz]), np.column_stack([noise_x, noise_y, noise_z])]).astype(np.float32)
+
+        is_ground, _, _ = segment_ground_ransac_csf(pts)
+        self.assertGreater(float(is_ground[: len(rx)].mean()), 0.98)
+        self.assertEqual(int(is_ground[len(rx) :].sum()), 0)
+
     def test_single_pcd_overlay_colors_ground_green_and_rest_blue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1063,6 +1078,125 @@ camera_matrix:
             sheet_pts = np.asarray(sheet.points)
             self.assertGreater(len(sheet_pts), 50)
             self.assertLess(float(np.max(np.abs(sheet_pts[:, 2] - (0.04 * sheet_pts[:, 0] - 0.025)))), 0.06)
+
+    def test_play_gocart_topdown_path_map_rendering(self) -> None:
+        import play_gocart_in_lidar as pg
+
+        xs = np.linspace(0.0, 20.0, 41)
+        poses_ts = np.linspace(100.0, 110.0, 41)
+        poses_xyz = np.column_stack([xs, np.zeros_like(xs), np.zeros_like(xs)])
+        px, py = np.meshgrid(np.linspace(-2.0, 22.0, 30), np.linspace(-4.0, 4.0, 10))
+        pcd_xyz = np.column_stack([px.ravel(), py.ravel(), np.zeros(px.size)]).astype(np.float64)
+        blue_colors = pg._blue_height_colormap(pcd_xyz[:, 2])
+
+        ov = pg._PathTopdownOverlay(pcd_xyz, poses_xyz, poses_ts, blue_colors, resolution=0.10)
+        early = ov.render_2d_overlay(None, poses_xyz[4], 0.0, poses_ts[4], poses_ts[0])
+        late = ov.render_2d_overlay(None, poses_xyz[36], 0.0, poses_ts[36], poses_ts[0])
+        hi_res = ov.render_highres_path_map(None, poses_ts[36], poses_ts[0])
+
+        self.assertGreater(early.shape[0], 50)
+        self.assertEqual(early.shape, late.shape)
+        self.assertGreater(int(np.count_nonzero(np.any(early != late, axis=2))), 20)
+        # Yellow driven trail pixels appear near midpoint (x=10) only once playback passes it
+        mid_c = int(round(((10.0 - ov.e_min) / ov.resolution - ov.bg_c0) * ov.disp_scale))
+        mid_r = int(round(((ov.n_max - 0.0) / ov.resolution - ov.bg_r0) * ov.disp_scale))
+        self.assertGreater(int(late[mid_r, mid_c, 2]), int(early[mid_r, mid_c, 2]) + 50)
+        self.assertGreater(hi_res.shape[1], 100)
+
+    def test_play_gocart_presegmented_pcd_sequential_highlight(self) -> None:
+        import open3d as o3d
+        import play_gocart_in_lidar as pg
+
+        # Straight 40m road with pre-segmented green ground labels (y in [-2,2]) + unsegmented blue walls/curb (y > 3)
+        rx, ry = np.meshgrid(np.linspace(0.0, 40.0, 81), np.linspace(-4.0, 4.0, 17))
+        xyz = np.column_stack([rx.ravel(), ry.ravel(), np.where(np.abs(ry.ravel()) > 2.5, 0.8, 0.0)]).astype(np.float64)
+        labels = np.where(np.abs(xyz[:, 1]) <= 2.2, 1, 0).astype(np.uint32)
+        poses_ts = np.linspace(100.0, 120.0, 41)
+        poses_xyz = np.column_stack([np.linspace(0.0, 40.0, 41), np.zeros(41), np.zeros(41)])
+        poses_yaws = np.zeros(41, dtype=np.float64)
+        blue_colors = pg._blue_height_colormap(xyz[:, 2])
+
+        ov = pg._SegmentedPCDProgressOverlay(
+            xyz,
+            labels,
+            poses_xyz,
+            poses_yaws,
+            poses_ts,
+            blue_colors,
+            resolution=0.12,
+            reveal_ahead=8.0,
+            reveal_behind=2.0,
+            reveal_lat=5.0,
+        )
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(xyz)
+        sheet = o3d.geometry.PointCloud()
+        outline = o3d.geometry.LineSet()
+
+        # At t=t0 (x=0): near front ground (x<=8) is green; far end (x>=25) stays blue
+        ov.sync_to_time(float(poses_ts[0]))
+        ov.update_3d_scene(pcd, sheet, outline, True)
+        cols0 = np.asarray(pcd.colors)
+        near = (labels == 1) & (xyz[:, 0] <= 7.5)
+        far = (labels == 1) & (xyz[:, 0] >= 25.0)
+        off_road = labels == 0
+        self.assertTrue(np.allclose(cols0[near], pg.LIGHT_GREEN_RGB, atol=1e-4))
+        self.assertTrue(np.allclose(cols0[far], blue_colors[far], atol=1e-4))
+        self.assertTrue(np.allclose(cols0[off_road], blue_colors[off_road], atol=1e-4))
+
+        # At t=t_end (x=40): all pre-segmented green ground points are lit green, off-road remains blue
+        ov.sync_to_time(float(poses_ts[-1]))
+        ov.update_3d_scene(pcd, sheet, outline, True)
+        cols_end = np.asarray(pcd.colors)
+        self.assertTrue(np.allclose(cols_end[labels == 1], pg.LIGHT_GREEN_RGB, atol=1e-4))
+        self.assertTrue(np.allclose(cols_end[off_road], blue_colors[off_road], atol=1e-4))
+
+        # Rewind back to t0 cleanly un-highlights far points back to blue
+        ov.sync_to_time(float(poses_ts[0]))
+        ov.update_3d_scene(pcd, sheet, outline, True)
+        cols_rewound = np.asarray(pcd.colors)
+        self.assertTrue(np.allclose(cols_rewound[far], blue_colors[far], atol=1e-4))
+
+    def test_play_gocart_camera_and_panel_helpers(self) -> None:
+        import play_gocart_in_lidar as pg
+
+        eye = np.array([0.0, -10.0, 5.0], dtype=np.float64)
+        center = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+        fwd = center - eye
+        fwd /= np.linalg.norm(fwd)
+        right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+        right /= np.linalg.norm(right)
+        up = np.cross(right, fwd)
+        dist = float(np.linalg.norm(center - eye))
+
+        eye_o, cen_o, up_o = pg.orbit_lookat_pose(eye, center, up, dx=40.0, dy=-25.0)
+        self.assertTrue(np.allclose(cen_o, center, atol=1e-6))
+        self.assertAlmostEqual(float(np.linalg.norm(cen_o - eye_o)), dist, places=5)
+        self.assertGreater(float(np.linalg.norm(eye_o - eye)), 0.1)
+        self.assertAlmostEqual(float(np.linalg.norm(up_o)), 1.0, places=5)
+
+        eye_p, cen_p = pg.pan_lookat_pose(eye, center, up, dx=30.0, dy=-20.0, dist=dist)
+        shift_eye = eye_p - eye
+        shift_cen = cen_p - center
+        self.assertTrue(np.allclose(shift_eye, shift_cen, atol=1e-9))
+        self.assertAlmostEqual(float(np.dot(shift_cen, fwd)), 0.0, places=6)
+
+        up_r = pg.roll_lookat_pose(eye, center, up, theta=0.45)
+        self.assertAlmostEqual(float(np.linalg.norm(up_r)), 1.0, places=6)
+        self.assertAlmostEqual(float(np.dot(up_r, fwd)), 0.0, places=6)
+        self.assertAlmostEqual(float(np.dot(up_r, up)), np.cos(0.45), places=5)
+
+        # Wide landscape image in BGR: B=20, G=180, R=240 -> RGB must swap B & R and letterbox centered
+        bgr = np.zeros((100, 200, 3), dtype=np.uint8)
+        bgr[:, :, 0] = 20
+        bgr[:, :, 1] = 180
+        bgr[:, :, 2] = 240
+        rgb_panel = pg.fit_bgr_into_panel(bgr, panel_w=200, panel_h=200, bg_bgr=(10, 10, 10))
+        self.assertEqual(rgb_panel.shape, (200, 200, 3))
+        self.assertTrue(rgb_panel.flags["C_CONTIGUOUS"])
+        # Top padding bar is background (10, 10, 10); center pixel has swapped (240, 180, 20)
+        self.assertTrue(np.array_equal(rgb_panel[5, 100], np.array([10, 10, 10], dtype=np.uint8)))
+        self.assertTrue(np.array_equal(rgb_panel[100, 100], np.array([240, 180, 20], dtype=np.uint8)))
 
 
 if __name__ == "__main__":

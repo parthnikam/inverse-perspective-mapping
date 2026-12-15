@@ -94,9 +94,9 @@ def add_ipm_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--cam-roll", type=float, default=0.0, help="Additional camera roll (deg).")
 
     ap.add_argument("--resolution", type=float, default=0.05, help="IPM output map resolution in meters/pixel.")
-    ap.add_argument("--fwd-min", type=float, default=1.8, help="Minimum forward IPM range (m).")
+    ap.add_argument("--fwd-min", type=float, default=1.6, help="Minimum forward IPM range (m).")
     ap.add_argument("--fwd-max", type=float, default=13.5, help="Maximum forward IPM range (m).")
-    ap.add_argument("--lat", type=float, default=11.0, help="Lateral half-width of IPM projection (m).")
+    ap.add_argument("--lat", type=float, default=12.5, help="Lateral half-width of IPM projection (m).")
     ap.add_argument("--prob-threshold", type=float, default=0.50, help="Road probability threshold (0-1).")
     ap.add_argument("--min-mask-frac", type=float, default=0.12, help="Skip blank/failed masks below this road ratio.")
     ap.add_argument("--close-m", type=float, default=0.25, help="Morphological close kernel diameter (m).")
@@ -107,7 +107,7 @@ def add_ipm_args(ap: argparse.ArgumentParser) -> None:
         help="Bridge unseen inter-frame blind wedges (m) without crossing observed non-road pixels (0 disables).",
     )
     ap.add_argument("--edge-sigma", type=float, default=0.0, help="Optional edge blur sigma (px; 0 = crisp edges).")
-    ap.add_argument("--max-gsd", type=float, default=0.25, help="Max ground meters/image-pixel cutoff (rejects grazing spikes; 0 disables).")
+    ap.add_argument("--max-gsd", type=float, default=0.22, help="Max ground meters/image-pixel cutoff (rejects grazing spikes; 0 disables).")
     ap.add_argument("--no-lidar-height", action="store_true", help="Do not refine camera height using LiDAR ground plane.")
     ap.add_argument(
         "--no-extrinsic-calib",
@@ -135,12 +135,12 @@ def add_lidar_args(ap: argparse.ArgumentParser) -> None:
 def add_csf_ransac_args(ap: argparse.ArgumentParser) -> None:
     """Attach Inverted Cloth Simulation (CSF) + Tiled RANSAC ground segmentation CLI options."""
     ap.add_argument("--cloth-resolution", type=float, default=0.5, help="Inverted cloth grid spacing (m).")
-    ap.add_argument("--cloth-threshold", type=float, default=0.15, help="Max |Z - cloth| distance (m) for CSF ground.")
-    ap.add_argument("--cloth-iterations", type=int, default=200, help="Max iterations for Inverted Cloth Simulation.")
-    ap.add_argument("--cloth-rigidness", type=int, default=3, help="Cloth rigidness / spring relaxation substeps per step.")
-    ap.add_argument("--ransac-tile-size", type=float, default=18.0, help="Spatial tile size (m) for local RANSAC ground planes.")
-    ap.add_argument("--ransac-distance", type=float, default=0.06, help="Point-to-plane inlier distance (m) for RANSAC.")
-    ap.add_argument("--ransac-iterations", type=int, default=250, help="RANSAC plane hypotheses per tile.")
+    ap.add_argument("--cloth-threshold", type=float, default=0.14, help="Max |Z - cloth| distance (m) for CSF ground.")
+    ap.add_argument("--cloth-iterations", type=int, default=180, help="Max iterations for Inverted Cloth Simulation.")
+    ap.add_argument("--cloth-rigidness", type=int, default=2, help="Cloth rigidness / spring relaxation substeps per step.")
+    ap.add_argument("--ransac-tile-size", type=float, default=6.0, help="Spatial tile size (m) for local RANSAC ground planes.")
+    ap.add_argument("--ransac-distance", type=float, default=0.09, help="Point-to-plane inlier distance (m) for RANSAC.")
+    ap.add_argument("--ransac-iterations", type=int, default=200, help="RANSAC plane hypotheses per tile.")
     ap.add_argument(
         "--min-normal-z",
         type=float,

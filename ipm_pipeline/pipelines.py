@@ -205,9 +205,9 @@ def calibrate_camera_extrinsics_from_lidar(
     traj: FusedTrajectory,
     lidar_dir: Path,
     *,
-    max_scans: int = 8,
+    max_scans: int = 18,
 ) -> list[CameraMaskInput]:
-    """Refine each camera's 3D orientation (yaw/pitch/roll in base_link) using LiDAR-to-image edge alignment.
+    """Refine each camera's 3D orientation (yaw/pitch/roll) using LiDAR edges and plane-mask consistency.
 
     Requires raw color images in a sibling folder (e.g. image_rect_color/) alongside each mask_dir.
     When only masks are available, skips cleanly while keeping URDF extrinsics intact.
@@ -249,37 +249,57 @@ def calibrate_camera_extrinsics_from_lidar(
 
         cfg = cam.config
         valid_fov = detect_chassis_occlusion_mask(all_masks, cfg.width, cfg.height, sample_count=60, edge_dilate_px=8)
-        top_cut = int(0.15 * cfg.height)
+        top_cut = int(0.10 * cfg.height)
         bot_cut = int(0.48 * cfg.height) if valid_fov is None else cfg.height
 
-        frames_data: list[tuple[np.ndarray, np.ndarray]] = []
+        frames_data: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         for mp in sample_masks:
             t_m = parse_timestamp_s(mp)
             pi = int(np.argmin(np.abs(pcd_ts - t_m)))
             ri = int(np.argmin(np.abs(raw_ts - t_m)))
-            if abs(float(pcd_ts[pi]) - t_m) > 0.5 or abs(float(raw_ts[ri]) - t_m) > 0.5:
+            if abs(float(pcd_ts[pi]) - t_m) > 0.25 or abs(float(raw_ts[ri]) - t_m) > 0.25:
                 continue
 
             pts_xyzi = load_pcd_xyzi(all_pcds[pi])
             if len(pts_xyzi) < 50:
                 continue
             pts_b = rig.T_base_lidar.apply(pts_xyzi[:, :3])
-            p_sub = pts_b[(pts_b[:, 0] > 3.0) & (pts_b[:, 0] < 32.0) & (pts_b[:, 2] > 0.25) & (pts_b[:, 2] < 3.0)]
-            if len(p_sub) < 20:
+            ag, bg, cg, ok_pl = fit_local_ground_plane_with_status(pts_b)
+            dz = (
+                pts_b[:, 2] - (ag * pts_b[:, 0] + bg * pts_b[:, 1] + cg)
+                if ok_pl
+                else pts_b[:, 2]
+            )
+            p_wall = pts_b[(pts_b[:, 0] > 2.0) & (pts_b[:, 0] < 32.0) & (dz > 0.15) & (dz < 3.0)]
+            if len(p_wall) < 20:
                 continue
-            az = np.arctan2(p_sub[:, 1], p_sub[:, 0])
-            ps = p_sub[np.argsort(az)]
+            az = np.arctan2(p_wall[:, 1], p_wall[:, 0])
+            ps = p_wall[np.argsort(az)]
             rs = np.linalg.norm(ps, axis=1)
-            jump = np.r_[False, np.abs(np.diff(rs)) > 1.5] | np.r_[np.abs(np.diff(rs)) > 1.5, False]
+            jump = np.r_[False, np.abs(np.diff(rs)) > 1.2] | np.r_[np.abs(np.diff(rs)) > 1.2, False]
             edge_pts = ps[jump]
             if len(edge_pts) < 12:
                 continue
+
+            curb_pts = pts_b[(pts_b[:, 0] > 1.5) & (pts_b[:, 0] < 22.0) & (dz >= 0.12) & (dz <= 2.2)]
+            g_pts = pts_b[(pts_b[:, 0] > 1.5) & (pts_b[:, 0] < 20.0) & (np.abs(dz) < 0.04)]
+            if len(curb_pts) > 900:
+                curb_pts = curb_pts[:: max(1, len(curb_pts) // 900)]
+            if len(g_pts) > 900:
+                g_pts = g_pts[:: max(1, len(g_pts) // 900)]
 
             im = cv2.imread(str(raw_imgs[ri]), cv2.IMREAD_GRAYSCALE)
             if im is None:
                 continue
             if im.shape[1] != cfg.width or im.shape[0] != cfg.height:
                 im = cv2.resize(im, (cfg.width, cfg.height), interpolation=cv2.INTER_AREA)
+
+            mask_bin = read_grayscale_mask(mp, cfg.width, cfg.height)
+            if mask_bin is None:
+                continue
+            mask_road = mask_bin >= 127
+            if valid_fov is not None:
+                mask_road = mask_road & valid_fov
 
             edges = cv2.Canny(im, 50, 150)
             edges[:top_cut, :] = 0
@@ -288,7 +308,8 @@ def calibrate_camera_extrinsics_from_lidar(
             else:
                 edges[bot_cut:, :] = 0
             dist_tf = cv2.distanceTransform(255 - edges, cv2.DIST_L2, 3)
-            frames_data.append((edge_pts - t_cam_tf.t[None, :], dist_tf))
+            t_cam = t_cam_tf.t[None, :]
+            frames_data.append((edge_pts - t_cam, g_pts - t_cam, curb_pts - t_cam, mask_road, dist_tf))
 
         if len(frames_data) < 2:
             calibrated.append(cam)
@@ -299,45 +320,68 @@ def calibrate_camera_extrinsics_from_lidar(
         def _rotation_from_params(yaw_d: float, pitch_d: float, roll_d: float) -> np.ndarray:
             return rot_z(math.radians(yaw_d)) @ r0 @ rot_x(math.radians(-pitch_d)) @ rot_z(math.radians(roll_d))
 
-        def _edge_cost(params: tuple[float, float, float]) -> float:
+        def _calib_cost(params: tuple[float, float, float]) -> float:
             yaw_d, pitch_d, roll_d = float(params[0]), float(params[1]), float(params[2])
-            if abs(yaw_d) > 25.0 or abs(pitch_d) > 12.0 or abs(roll_d) > 6.0:
-                return 100.0
+            if abs(yaw_d) > 25.0 or abs(pitch_d) > 10.0 or abs(roll_d) > 10.0:
+                return 200.0
             r_opt_base = _rotation_from_params(yaw_d, pitch_d, roll_d).T
-            all_vals: list[np.ndarray] = []
-            for p_rel, dtf in frames_data:
-                po = (r_opt_base @ p_rel.T).T
-                ok = po[:, 2] > 2.0
-                if int(ok.sum()) < 8:
-                    continue
-                u = np.rint(cfg.fx * po[ok, 0] / po[ok, 2] + cfg.cx).astype(int)
-                v = np.rint(cfg.fy * po[ok, 1] / po[ok, 2] + cfg.cy).astype(int)
-                inb = (u >= 0) & (u < cfg.width) & (v >= top_cut) & (v < bot_cut)
-                if int(inb.sum()) < 8:
-                    continue
-                all_vals.append(dtf[v[inb], u[inb]])
-            if not all_vals:
-                return 100.0
-            merged = np.concatenate(all_vals)
-            if len(merged) < 60:
-                return 100.0
-            return float(np.mean(np.minimum(merged, 30.0)))
+            ed_list: list[float] = []
+            curb_in, curb_tot, g_in, g_tot = 0, 0, 0, 0
+            for edge_rel, g_rel, curb_rel, m_road, dtf in frames_data:
+                po = (r_opt_base @ edge_rel.T).T
+                ok = po[:, 2] > 1.0
+                if int(ok.sum()) >= 6:
+                    u = np.rint(cfg.fx * po[ok, 0] / po[ok, 2] + cfg.cx).astype(int)
+                    v = np.rint(cfg.fy * po[ok, 1] / po[ok, 2] + cfg.cy).astype(int)
+                    inb = (u >= 0) & (u < cfg.width) & (v >= top_cut) & (v < bot_cut)
+                    if int(inb.sum()) >= 4:
+                        ed_list.append(float(np.median(np.minimum(dtf[v[inb], u[inb]], 30.0))))
+                for pts_rel, is_curb in ((curb_rel, True), (g_rel, False)):
+                    if len(pts_rel) == 0:
+                        continue
+                    pc = (r_opt_base @ pts_rel.T).T
+                    okp = pc[:, 2] > 0.5
+                    if not np.any(okp):
+                        continue
+                    up = np.rint(cfg.fx * pc[okp, 0] / pc[okp, 2] + cfg.cx).astype(int)
+                    vp = np.rint(cfg.fy * pc[okp, 1] / pc[okp, 2] + cfg.cy).astype(int)
+                    inbp = (up >= 0) & (up < cfg.width) & (vp >= top_cut) & (vp < cfg.height)
+                    if np.any(inbp):
+                        hits = m_road[vp[inbp], up[inbp]]
+                        if is_curb:
+                            curb_in += int(hits.sum())
+                            curb_tot += int(inbp.sum())
+                        else:
+                            g_in += int(hits.sum())
+                            g_tot += int(inbp.sum())
+            if not ed_list:
+                return 200.0
+            ed = float(np.mean(ed_list))
+            curb_frac = float(curb_in) / float(max(curb_tot, 1))
+            g_miss = 1.0 - float(g_in) / float(max(g_tot, 1))
+            return ed + 100.0 * curb_frac + 15.0 * g_miss
 
-        base_cost = _edge_cost((0.0, 0.0, 0.0))
+        base_cost = _calib_cost((0.0, 0.0, 0.0))
         best_c = base_cost
         best_params = (0.0, 0.0, 0.0)
-        for yd in np.linspace(-20.0, 20.0, 41):
-            for pd in np.linspace(-6.0, 6.0, 13):
-                c = _edge_cost((float(yd), float(pd), 0.0))
-                if c < best_c:
-                    best_c = c
-                    best_params = (float(yd), float(pd), 0.0)
+        for yd in np.linspace(-20.0, 20.0, 21):
+            for pd in np.linspace(-5.0, 5.0, 5):
+                for rd in np.linspace(-6.0, 6.0, 7):
+                    c = _calib_cost((float(yd), float(pd), float(rd)))
+                    if c < best_c:
+                        best_c = c
+                        best_params = (float(yd), float(pd), float(rd))
 
-        opt_res = minimize(_edge_cost, best_params, method="Nelder-Mead", options={"maxiter": 120})
+        opt_res = minimize(
+            _calib_cost,
+            best_params,
+            method="Nelder-Mead",
+            options={"maxiter": 90, "xatol": 0.05, "fatol": 0.01},
+        )
         y_opt, p_opt, r_opt = float(opt_res.x[0]), float(opt_res.x[1]), float(opt_res.x[2])
         fin_cost = float(opt_res.fun)
 
-        if fin_cost < min(0.88 * base_cost, 12.0) and (abs(y_opt) > 0.3 or abs(p_opt) > 0.3 or abs(r_opt) > 0.3):
+        if fin_cost < min(0.92 * base_cost, 25.0) and (abs(y_opt) > 0.3 or abs(p_opt) > 0.3 or abs(r_opt) > 0.3):
             r_cal = _rotation_from_params(y_opt, p_opt, r_opt)
             new_ext = replace(
                 cfg.extrinsics,
@@ -350,7 +394,7 @@ def calibrate_camera_extrinsics_from_lidar(
             print(
                 f"[Calibration:{cam.name}] Refined extrinsics from LiDAR edges: "
                 f"yaw={y_opt:+.2f} deg, pitch={p_opt:+.2f} deg, roll={r_opt:+.2f} deg "
-                f"(edge err {base_cost:.2f} -> {fin_cost:.2f} px)"
+                f"(cost {base_cost:.2f} -> {fin_cost:.2f})"
             )
         calibrated.append(cam)
 
@@ -421,15 +465,15 @@ def build_ipm_road_map(
     output_name: str = "ipm_road_map_green.png",
     meta_name: str = "ipm_road_map_metadata.json",
     resolution: float = 0.05,
-    fwd_min: float = 1.8,
+    fwd_min: float = 1.6,
     fwd_max: float = 13.5,
-    lat: float = 11.0,
+    lat: float = 12.5,
     prob_threshold: float = 0.50,
     min_mask_frac: float = 0.12,
     close_m: float = 0.25,
     bridge_unseen_m: float = 1.6,
     edge_sigma_px: float = 0.0,
-    max_gsd_m: float = 0.25,
+    max_gsd_m: float = 0.22,
     use_dyn_attitude: bool = True,
     max_frames: int | None = None,
     debug_dir: Path | None = None,
@@ -773,12 +817,12 @@ def overlay_ipm_on_pcd(
     road_alpha_threshold: float = 0.5,
     ground_label: int = 1,
     cloth_resolution: float = 0.5,
-    cloth_threshold: float = 0.15,
-    cloth_iterations: int = 200,
-    cloth_rigidness: int = 3,
-    ransac_tile_size: float = 18.0,
-    ransac_distance: float = 0.06,
-    ransac_iterations: int = 250,
+    cloth_threshold: float = 0.14,
+    cloth_iterations: int = 180,
+    cloth_rigidness: int = 2,
+    ransac_tile_size: float = 6.0,
+    ransac_distance: float = 0.09,
+    ransac_iterations: int = 200,
     min_normal_z: float = 0.85,
 ) -> tuple[Path, Path, Path, Path, dict]:
     """Overlay green IPM map on a single .pcd, intersect with RANSAC+CSF ground, and save green/blue .pcd + PNGs."""

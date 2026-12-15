@@ -161,8 +161,8 @@ def _compute_ipm_uv_and_weights(
         taper_lat = np.clip((lat_half - np.abs(l_loc)) / 0.5, 0.0, 1.0)
         taper = taper * taper_lat
 
-    # Strongly prefer close, low-GSD views over distant horizon-truncated frames
-    w_gsd = 1.0 / (1.0 + (gsd / 0.055) ** 2) ** 2
+    # Smoothly favor sharp close views while retaining multi-frame blending across wide lanes
+    w_gsd = 1.0 / (1.0 + (gsd / 0.09) ** 2)
     weights = np.where(valid, w_gsd * taper, 0.0)
     return u.astype(np.float32), v.astype(np.float32), weights.astype(np.float32), valid
 
@@ -373,6 +373,14 @@ class IPMGridAccumulator:
         )
 
 
+def default_min_seen_weight(seen: np.ndarray) -> float:
+    """Compute balanced minimum accumulated observation weight suppressing isolated far-horizon spikes."""
+    pos_seen = seen[seen > 0.0]
+    if len(pos_seen) == 0:
+        return 0.0
+    return min(0.22, 0.08 * float(np.median(pos_seen)))
+
+
 def stylize_green_black(
     prob: np.ndarray,
     seen: np.ndarray,
@@ -384,7 +392,7 @@ def stylize_green_black(
     green_rgb: tuple[int, int, int] = (34, 197, 94),
     min_seen_weight: float | None = None,
     bridge_unseen_m: float = 1.6,
-    trim_thin_m: float = 0.35,
+    trim_thin_m: float = 0.50,
 ) -> np.ndarray:
     """Render a continuous crisp green road map without spilling onto observed non-road pixels.
 
@@ -392,11 +400,7 @@ def stylize_green_black(
     and bridges small unseen blind spots (`seen <= eff_min_seen`, e.g. inter-frame 1 Hz wedges)
     while strictly blocking any growth into cells actually observed as non-road (`prob < threshold`).
     """
-    if min_seen_weight is None:
-        pos_seen = seen[seen > 0.0]
-        eff_min_seen = min(0.06, 0.04 * float(np.median(pos_seen))) if len(pos_seen) > 0 else 0.0
-    else:
-        eff_min_seen = float(min_seen_weight)
+    eff_min_seen = default_min_seen_weight(seen) if min_seen_weight is None else float(min_seen_weight)
 
     thresh_seen = max(eff_min_seen, 0.0)
     road = ((prob >= prob_threshold) & (seen > thresh_seen)).astype(np.uint8) * 255

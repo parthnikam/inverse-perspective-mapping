@@ -13,6 +13,7 @@ Turns camera road masks, GPS, IMU, and LiDAR scans into:
 - `run_full_pipeline.py` — Runs the full workflow in one go: builds the top-down road map from camera masks, builds the top-down LiDAR map, and creates the overlay image.
 - `build_campus_ipm_map.py` — Builds only the top-down green-on-black road map (`ipm_road_map_green.png` + metadata JSON) from camera masks, GPS, and IMU.
 - `lidar_topdown_overlay.py` — Overlays an existing green IPM road map onto a single `.pcd` file, finds intersecting ground points via RANSAC + Inverted Cloth Simulation, and saves a green/blue colored `.pcd` + top-down PNGs.
+- `play_gocart_in_lidar.py` — Unified desktop player displaying the 3D LiDAR ground playback in the main canvas, stacked Left/Right camera overlay frames on the top-right, the live top-down road/path map on the bottom-right, `pcl_viewer`-style controls, and continuous looping by default.
 - `segment_lidar_ground_plane.py` — Labels LiDAR ground points that fall inside the road map and stitches all scans into a single `.pcd` or `.ply` 3D point cloud.
 
 ### Library (`ipm_pipeline/`)
@@ -88,6 +89,21 @@ python3 segment_lidar_ground_plane.py \
   --voxel-size 0.05
 ```
 
+### 5. Play Go-Kart Sequentially Inside Segmented Map
+Pass the pre-segmented `lidar_ipm_overlay.pcd` from step 3 along with `--left-masks` and `--right-masks` (e.g. `image_overlays`) to launch the unified dashboard (3D view center, stacked left/right overlays top-right, top-down map bottom-right, continuous looping enabled):
+```bash
+python3 play_gocart_in_lidar.py \
+  --data-dir /path/to/dataset \
+  --pcd /path/to/output/lidar_ipm_overlay.pcd \
+  --left-masks /path/to/left_image_overlays \
+  --right-masks /path/to/right_image_overlays \
+  --urdf /path/to/rover.urdf \
+  --follow
+```
+Mouse & Keyboard Controls (`pcl_viewer` style):
+- `Left-drag`: Orbit | `Shift + Left-drag` or `Middle-drag`: Pan | `Ctrl + Left-drag`: Roll | `Scroll` or `Right-drag Up/Down`: Zoom
+- `Space`/`P`: Play/Pause | `F`: Follow | `T`: Top-Down | `M`: Road Outline | `R`: Restart | `C`: Reset Camera | `[`/`]`: ±1s | `Q`/`Esc`: Quit
+
 ---
 
 ## Parameters and What They Mean
@@ -129,14 +145,14 @@ python3 segment_lidar_ground_plane.py \
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--resolution` | `0.05` | Map pixel size in meters (e.g. `0.05` = 5 cm per pixel). |
-| `--fwd-min`, `--fwd-max` | `1.8`, `13.5` | Closest and farthest forward distance from the camera to project onto the map (meters). |
-| `--lat` | `11.0` | Side-to-side half-width of the projected area per frame (meters). |
+| `--fwd-min`, `--fwd-max` | `1.6`, `13.5` | Closest and farthest forward distance from the camera to project onto the map (meters). |
+| `--lat` | `12.5` | Side-to-side half-width of the projected area per frame (meters). |
 | `--prob-threshold` | `0.50` | Minimum weighted road score (`0` to `1`) for a cell to count as road. |
 | `--min-mask-frac` | `0.12` | Skip frames where less than this fraction of the mask is road (filters blank/bad masks). |
 | `--close-m` | `0.25` | Size in meters of the morphological close filter applied to the final road mask. |
 | `--bridge-unseen-m` | `1.6` | Bridge narrow unseen blind spots (`m`) without crossing pixels observed as non-road (`0` disables). |
 | `--edge-sigma` | `0.0` | Optional Gaussian edge blur sigma in pixels (`0` keeps crisp binary edges). |
-| `--max-gsd` | `0.25` | Max ground meters per image pixel cutoff (`0` disables; suppresses grazing horizon spikes). |
+| `--max-gsd` | `0.22` | Max ground meters per image pixel cutoff (`0` disables; suppresses grazing horizon spikes). |
 | `--max-frames` | all | Maximum number of mask frames to process per camera. |
 
 ### LiDAR & 3D Segmentation Settings
@@ -146,12 +162,18 @@ python3 segment_lidar_ground_plane.py \
 | `--min-range`, `--max-range` | `1.5`, `35.0` | Ignore LiDAR points closer than `min-range` or farther than `max-range` (meters). |
 | `--stride` | `1` | Process every N-th LiDAR scan (e.g. `2` skips every other scan for faster runs). |
 | `--max-scans` | all | Maximum number of LiDAR scans to process. |
-| `--ipm-map` | `<output-dir>/ipm_road_map_green.png` | Road map image to overlay or use for segmentation. |
+| `--ipm-map` | `<output-dir>/ipm_road_map_green.png` | Road map image to overlay or replay (`lidar_topdown_overlay.py`, `play_gocart_in_lidar.py`). |
 | `--ipm-meta` | `<output-dir>/ipm_road_map_metadata.json` | Metadata JSON matching `--ipm-map`. |
 | `--output` | `<output-dir>/segmented_stitched_lidar.pcd` (or `<output-dir>/lidar_ipm_overlay.pcd`) | Output path for the `.pcd` or `.ply` point cloud. |
-| `--pcd` | required (`lidar_topdown_overlay.py`) | Input single `.pcd`/`.ply` cloud in ENU coordinates for `lidar_topdown_overlay.py`. |
-| `--cloth-resolution`, `--cloth-threshold` | `0.5`, `0.15` | Inverted Cloth Simulation grid spacing and height cutoff (m). |
-| `--ransac-tile-size`, `--ransac-distance` | `18.0`, `0.06` | Tiled RANSAC plane window size and inlier tolerance (m). |
+| `--pcd` | required (`lidar_topdown_overlay.py`) | Input single `.pcd`/`.ply` cloud in ENU coordinates (`lidar_topdown_overlay.py`, optional in `play_gocart_in_lidar.py`). |
+| `--cloth-resolution`, `--cloth-threshold` | `0.5`, `0.14` | Inverted Cloth Simulation grid spacing and height cutoff (m). |
+| `--ransac-tile-size`, `--ransac-distance` | `6.0`, `0.09` | Local Stage-2 RANSAC refinement tile size and inlier tolerance (m). |
+| `--no-csf-ransac` | off | Fallback to `--ground-z-min`/`--ground-z-max` height band instead of CSF + Tiled RANSAC (`play_gocart_in_lidar.py`). |
+| `--force-resegment` | off | Re-run CSF+RANSAC & IPM even when `--pcd` already contains segmented ground labels (`play_gocart_in_lidar.py`). |
+| `--no-progressive-ground` | off | Light all pre-segmented green ground points at `t=0` instead of sequential reveal (`play_gocart_in_lidar.py`). |
+| `--no-loop` | off | Pause cleanly at the end instead of continuously looping playback (`play_gocart_in_lidar.py`). |
+| `--save-topdown-map` | off | Save the top-down path & road map PNG when playback exits (`play_gocart_in_lidar.py`). |
+| `--no-topdown-map` | off | Disable the live 2D Top-Down Path & Road Map window / video inset (`play_gocart_in_lidar.py`). |
 | `--ground-only-output` | off | Optional `.pcd`/`.ply` path to save only the labeled road points. |
 | `--save-per-scan-dir` | off | Optional folder to save each segmented scan individually. |
 | `--z-min`, `--z-max` | `-0.5`, `8.0` | Keep LiDAR points within this height range relative to the local ground (meters). |
@@ -171,6 +193,7 @@ Saved inside `--output-dir`:
 - `lidar_ipm_overlay.pcd` — Input `--pcd` colored green on intersecting ground points (`label=1`) and blue elsewhere (`label=0`).
 - `lidar_ipm_overlay.png` — LiDAR map with the green road map overlaid on top.
 - `lidar_topdown_metadata.json` — LiDAR map bounds, scan counts, and resolution.
+- `topdown_path_map.png` — Top-down LiDAR, road mask, and driven path map (when running `play_gocart_in_lidar.py` with `--output-dir` / `--save-topdown-map`).
 - `segmented_stitched_lidar.pcd` — Combined 3D point cloud with labeled road points (when running `segment_lidar_ground_plane.py`).
 - `segmented_stitched_lidar_metadata.json` — Point counts and settings used for the stitched cloud.
 
